@@ -1,0 +1,2 @@
+ASL Character Recognition Model Evaluation:
+The trained MobileNetV2-based ASL character recognition model was evaluated on a held-out test set containing 180 images across 36 classes. The model achieved a test accuracy of 73.33%, with a macro F1-score of 0.7095. A detailed classification report and confusion matrix were generated to analyze class-wise performance and identify classes requiring further improvement
