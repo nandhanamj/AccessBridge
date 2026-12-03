@@ -1,0 +1,24 @@
+{
+  "seed": 20261203,
+  "epochs": 30,
+  "batch_size": 32,
+  "statistics_batch_size": 64,
+  "device": "cpu",
+  "feature_version": "baseline",
+  "candidates": [
+    {
+      "hidden_dim": 64,
+      "num_layers": 2,
+      "dropout": 0.2,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0
+    },
+    {
+      "hidden_dim": 128,
+      "num_layers": 2,
+      "dropout": 0.2,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0
+    }
+  ]
+}

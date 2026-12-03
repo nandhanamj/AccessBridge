@@ -176,3 +176,9 @@ postgres_data/
 build/
 
 dist/
+
+/outputs/processed/
+/outputs/experiments/
+/outputs/dataset_audit/
+/isl_decode_audit.csv
+/isl_video_audit.csv
