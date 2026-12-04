@@ -113,7 +113,7 @@ class LiveISLWebcamSession:
                 return 1
 
             self.feature_extractor = self.feature_extractor_factory(
-                mirrored_input=True
+                mirrored_input=False
             )
             self._holistic = self.holistic_factory(**HOLISTIC_CONFIG)
             if self.preview:
@@ -134,16 +134,16 @@ class LiveISLWebcamSession:
                     print("Webcam frame could not be read; stopping preview.", file=sys.stderr)
                     return 1
 
-                mirrored_bgr = self.cv2.flip(frame_bgr, 1)
-                frame_rgb = self.cv2.cvtColor(mirrored_bgr, self.cv2.COLOR_BGR2RGB)
+                frame_rgb = self.cv2.cvtColor(frame_bgr, self.cv2.COLOR_BGR2RGB)
                 frame_rgb.flags.writeable = False
                 results = self._holistic.process(frame_rgb)
                 frame_rgb.flags.writeable = True
+                mirrored_bgr = self.cv2.flip(frame_bgr, 1)
 
                 anatomical_hands = normalize_holistic_hands(
                     results.left_hand_landmarks,
                     results.right_hand_landmarks,
-                    mirrored_input=True,
+                    mirrored_input=False,
                 )
 
                 current_timestamp = self.monotonic()
@@ -178,7 +178,7 @@ class LiveISLWebcamSession:
                             results,
                             current_timestamp,
                             sample_index,
-                            mirrored_input=True,
+                            mirrored_input=False,
                         )
                         if (
                             not isinstance(feature_vector, np.ndarray)

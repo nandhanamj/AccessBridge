@@ -68,7 +68,7 @@ class LiveISLWebcamTests(unittest.TestCase):
             COLOR_BGR2RGB=1,
             FONT_HERSHEY_SIMPLEX=2,
             LINE_AA=4,
-            flip=Mock(side_effect=lambda frame, _: frame),
+            flip=Mock(side_effect=lambda frame, _: np.flip(frame, axis=1).copy()),
             cvtColor=Mock(side_effect=lambda frame, _: frame),
             namedWindow=Mock(),
             imshow=Mock(),
@@ -140,12 +140,10 @@ class LiveISLWebcamTests(unittest.TestCase):
         self.assertTrue(holistic.closed)
         cv2.destroyAllWindows.assert_called_once()
 
-    def test_rgb_conversion_mirror_and_holistic_once(self):
+    def test_mediapipe_receives_unmirrored_frame_and_preview_stays_mirrored(self):
         cv2 = self.make_cv2()
-        camera = FakeCamera(frames=[
-            np.zeros((8, 8, 3), dtype=np.uint8),
-            np.zeros((8, 8, 3), dtype=np.uint8),
-        ])
+        frame = np.arange(8 * 8 * 3, dtype=np.uint8).reshape((8, 8, 3))
+        camera = FakeCamera(frames=[frame])
         holistic = FakeHolistic()
         feature_extractor = FakeFeatureExtractor()
         factory = Mock(return_value=holistic)
@@ -153,14 +151,14 @@ class LiveISLWebcamTests(unittest.TestCase):
             camera_factory=Mock(return_value=camera),
             holistic_factory=factory,
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[0.0, 0.0, 0.2]),
+            monotonic=Mock(side_effect=[0.0, 0.0]),
             cv2_module=cv2,
         )
-        session.run()
-        cv2.flip.assert_called()
-        cv2.cvtColor.assert_called()
-        args = cv2.cvtColor.call_args
-        self.assertEqual(args.args[1], cv2.COLOR_BGR2RGB)
+        self.assertEqual(session.run(), 0)
+        cv2.flip.assert_called_once_with(frame, 1)
+        cv2.cvtColor.assert_called_once_with(frame, cv2.COLOR_BGR2RGB)
+        np.testing.assert_array_equal(holistic.processed[0], frame)
+        np.testing.assert_array_equal(cv2.imshow.call_args.args[1], np.flip(frame, axis=1))
         factory.assert_called_once()
         self.assertEqual(factory.call_args.kwargs, {
             "static_image_mode": False,
@@ -172,7 +170,7 @@ class LiveISLWebcamTests(unittest.TestCase):
             "min_tracking_confidence": 0.5,
         })
 
-    def test_mirrored_handedness_and_feature_timestamps_are_forwarded(self):
+    def test_unmirrored_handedness_and_feature_timestamps_are_forwarded(self):
         cv2 = self.make_cv2()
         camera = FakeCamera(frames=[np.zeros((8, 8, 3), dtype=np.uint8)])
         left = object()
@@ -192,14 +190,15 @@ class LiveISLWebcamTests(unittest.TestCase):
         )
         with patch("preprocessing.video.live_isl_webcam.normalize_holistic_hands") as normalize:
             normalize.return_value = SimpleNamespace(
-                anatomical_left_hand=right,
-                anatomical_right_hand=left,
+                anatomical_left_hand=left,
+                anatomical_right_hand=right,
             )
             session.run()
-        normalize.assert_called_once_with(left, right, mirrored_input=True)
+        normalize.assert_called_once_with(left, right, mirrored_input=False)
+        session.feature_extractor_factory.assert_called_once_with(mirrored_input=False)
         self.assertEqual(feature_extractor.calls[0][1], 10.1)
         self.assertEqual(feature_extractor.calls[0][2], 0)
-        self.assertTrue(feature_extractor.calls[0][3])
+        self.assertFalse(feature_extractor.calls[0][3])
 
     def test_sample_callback_is_atomic_with_feature_extraction_state(self):
         cv2 = self.make_cv2()
