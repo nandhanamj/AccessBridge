@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 
+from preprocessing.features.live_isl_feature_extractor import LiveISLFeatureExtractor
+from preprocessing.video.live_camera_capture import CapturedFrame, CaptureStartupError
 from preprocessing.video.live_isl_webcam import LiveISLWebcamSession, run_live_isl_webcam
+from training.isl_lstm.live_coordinator import (
+    CoordinatorSubmissionBusyError,
+    LiveISLInferenceCoordinator,
+)
 
 
 class FakeCamera:
@@ -33,6 +41,54 @@ class FakeCamera:
         self.released = True
 
 
+class ScriptedCapture:
+    def __init__(self, frames=(), *, error=None):
+        self._frames = [
+            CapturedFrame(frame, frame_id, timestamp, 0)
+            for frame_id, (frame, timestamp) in enumerate(frames)
+        ]
+        self.frames = self._Frames(self)
+        self.error = error
+        self.started = False
+        self.stopped = False
+        self.shutdown_diagnostic = SimpleNamespace(
+            camera_release_status="not_applicable",
+            camera_release_error=None,
+        )
+
+    def start(self):
+        self.started = True
+        if self.error == "startup":
+            self.stopped = True
+            raise CaptureStartupError("synthetic camera startup failure")
+
+    def request_stop(self):
+        self.stopped = True
+
+    def check_error(self):
+        return "synthetic camera read failure" if self.error == "read" else None
+
+    @property
+    def is_alive(self):
+        return bool(self._frames) and not self.stopped
+
+    @property
+    def is_stopped(self):
+        return self.stopped
+
+    def reset_generation(self):
+        self._frames.clear()
+        return 1
+
+    class _Frames:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def get(self, timeout=None):
+            del timeout
+            return self.owner._frames.pop(0) if self.owner._frames else None
+
+
 class FakeHolistic:
     def __init__(self, results=None):
         self.results = results or SimpleNamespace(
@@ -51,9 +107,25 @@ class FakeHolistic:
         self.closed = True
 
 
+class FrameTrackingHolistic(FakeHolistic):
+    def process(self, rgb):
+        self.processed.append(rgb)
+        return SimpleNamespace(
+            pose_landmarks=None,
+            left_hand_landmarks=None,
+            right_hand_landmarks=None,
+            frame_id=int(rgb[0, 0, 0]),
+        )
+
+
 class FakeFeatureExtractor:
     def __init__(self):
         self.calls = []
+        self.state_lock = threading.RLock()
+        self.reset_count = 0
+
+    def reset(self):
+        self.reset_count += 1
 
     def extract_frame(self, results, timestamp, sample_index, *, mirrored_input):
         self.calls.append((results, timestamp, sample_index, mirrored_input))
@@ -62,6 +134,21 @@ class FakeFeatureExtractor:
 
 class LiveISLWebcamTests(unittest.TestCase):
     def make_cv2(self):
+        drawing_utils = SimpleNamespace(
+            DrawingSpec=lambda **kwargs: SimpleNamespace(**kwargs),
+            draw_landmarks=Mock(),
+        )
+        fake_mp = SimpleNamespace(
+            solutions=SimpleNamespace(
+                drawing_utils=drawing_utils,
+                hands=SimpleNamespace(HAND_CONNECTIONS=object()),
+            )
+        )
+        mp_patcher = patch("preprocessing.video.live_isl_webcam.mp", fake_mp)
+        mp_patcher.start()
+        self.addCleanup(mp_patcher.stop)
+        self.drawing_utils = drawing_utils
+
         cv2 = SimpleNamespace(
             VideoCapture=Mock(),
             WINDOW_NORMAL=0,
@@ -79,33 +166,193 @@ class LiveISLWebcamTests(unittest.TestCase):
         )
         return cv2
 
-    def test_camera_open_failure_releases_no_holistic_and_returns_one(self):
+    def run_session(self, session, frames=(), *, timestamps=None, error=None):
+        frame_list = list(frames)
+        if timestamps is None:
+            timestamps = [float(index) for index in range(len(frame_list))]
+        capture = ScriptedCapture(zip(frame_list, timestamps), error=error)
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture,
+        ):
+            result = session.run()
+        return result, capture
+
+    def make_timestamped_session(
+        self,
+        frame_timestamps,
+        *,
+        sample_callback=None,
+        feature_history_capacity=25,
+    ):
         cv2 = self.make_cv2()
-        camera = FakeCamera(opened=False)
+        cv2.waitKey.side_effect = [0] * (len(frame_timestamps) - 1) + [ord("q")]
+        frames = [
+            np.full((8, 8, 3), frame_index, dtype=np.uint8)
+            for frame_index in range(len(frame_timestamps))
+        ]
+        camera = FakeCamera(frames=frames)
+        holistic = FrameTrackingHolistic()
+        extractor = FakeFeatureExtractor()
+        monotonic = Mock(side_effect=[frame_timestamps[0], *frame_timestamps])
+        session = LiveISLWebcamSession(
+            holistic_factory=Mock(return_value=holistic),
+            feature_extractor_factory=Mock(return_value=extractor),
+            sample_callback=sample_callback,
+            monotonic=monotonic,
+            cv2_module=cv2,
+            feature_history_capacity=feature_history_capacity,
+        )
+        return session, camera, holistic, extractor
+
+    def test_camera_open_failure_is_reported_before_holistic_creation(self):
+        cv2 = self.make_cv2()
+        holistic_factory = Mock()
         session = LiveISLWebcamSession(
             camera_index=3,
-            camera_factory=Mock(return_value=camera),
-            holistic_factory=Mock(),
+            holistic_factory=holistic_factory,
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
-        session.holistic_factory.assert_not_called()
+        result, capture = self.run_session(session, error="startup")
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        holistic_factory.assert_not_called()
 
-    def test_normal_exit_releases_camera_closes_holistic_and_returns_zero(self):
+    def test_missing_holistic_factory_fails_before_capture_starts(self):
+        output = StringIO()
+        with patch("preprocessing.video.live_isl_webcam.mp", None), patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture"
+        ) as capture_factory:
+            session = LiveISLWebcamSession(preview=False)
+            with redirect_stderr(output):
+                result = session.run()
+
+        self.assertEqual(result, 1)
+        self.assertIn("MediaPipe Holistic is unavailable", output.getvalue())
+        capture_factory.assert_not_called()
+
+    def test_run_retains_capture_when_stop_fails_and_allows_retry(self):
+        class RetainedCapture:
+            def __init__(self):
+                self.is_alive = True
+                self.is_stopped = False
+                self.stop_failures = 1
+
+            def start(self):
+                raise RuntimeError("synthetic capture startup failure")
+
+            def request_stop(self):
+                if self.stop_failures:
+                    self.stop_failures -= 1
+                    raise RuntimeError("synthetic capture stop failure")
+                self.is_alive = False
+                self.is_stopped = True
+
+        capture = RetainedCapture()
+        session = LiveISLWebcamSession(
+            preview=False,
+            holistic_factory=Mock(return_value=FakeHolistic()),
+            cv2_module=self.make_cv2(),
+        )
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture,
+        ):
+            self.assertEqual(session.run(), 1)
+
+        self.assertIs(session._capture, capture)
+        self.assertTrue(capture.is_alive)
+        session.request_stop()
+        self.assertTrue(capture.is_stopped)
+        self.assertIsNone(session._capture)
+
+    def test_request_stop_handles_closed_legacy_process_without_clearing_reference(self):
+        class ClosedProcessCapture:
+            def __init__(self):
+                self.closed = False
+
+            def request_stop(self):
+                self.closed = True
+
+            @property
+            def is_alive(self):
+                if self.closed:
+                    raise ValueError("process object is closed")
+                return True
+
+        capture = ClosedProcessCapture()
+        session = LiveISLWebcamSession(preview=False)
+        session._capture = capture
+
+        session.request_stop()
+
+        self.assertTrue(capture.closed)
+        self.assertIs(session._capture, capture)
+
+    def test_request_stop_uses_explicit_stopped_state(self):
+        class ExplicitlyStoppedCapture:
+            is_stopped = True
+
+            def request_stop(self):
+                pass
+
+            @property
+            def is_alive(self):
+                raise AssertionError("is_alive must not be queried")
+
+        session = LiveISLWebcamSession(preview=False)
+        session._capture = ExplicitlyStoppedCapture()
+
+        session.request_stop()
+
+        self.assertIsNone(session._capture)
+
+    def test_request_stop_retains_capture_when_stopped_state_is_unknown(self):
+        class UnknownCapture:
+            def request_stop(self):
+                pass
+
+            @property
+            def is_alive(self):
+                raise AttributeError("process state unavailable")
+
+        capture = UnknownCapture()
+        session = LiveISLWebcamSession(preview=False)
+        session._capture = capture
+
+        session.request_stop()
+
+        self.assertIs(session._capture, capture)
+
+    def test_capture_stopped_requires_positive_capture_confirmation(self):
+        class CaptureState:
+            is_stopped = False
+
+        session = LiveISLWebcamSession(preview=False)
+        self.assertTrue(session.capture_stopped)
+
+        session._capture = CaptureState()
+        self.assertFalse(session.capture_stopped)
+
+        session._capture.is_stopped = True
+        self.assertTrue(session.capture_stopped)
+
+    def test_normal_exit_closes_holistic_and_returns_zero(self):
         cv2 = self.make_cv2()
         camera = FakeCamera(frames=[np.zeros((8, 8, 3), dtype=np.uint8)])
         holistic = FakeHolistic()
         feature_extractor = FakeFeatureExtractor()
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[0.0, 0.0]),
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 0)
-        self.assertTrue(camera.released)
+        result, _capture = self.run_session(
+            session,
+            camera.frames,
+            timestamps=[0.0],
+        )
+        self.assertEqual(result, 0)
         self.assertTrue(holistic.closed)
         cv2.destroyAllWindows.assert_called_once()
 
@@ -115,29 +362,26 @@ class LiveISLWebcamTests(unittest.TestCase):
         holistic = FakeHolistic()
         session_end = Mock(side_effect=RuntimeError("reset failed"))
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             session_end_callback=session_end,
             cv2_module=cv2,
         )
 
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
+        result, _capture = self.run_session(session, camera.frames, timestamps=[0.0])
+        self.assertEqual(result, 1)
         self.assertTrue(holistic.closed)
         session_end.assert_called_once()
 
-    def test_read_failure_is_graceful_and_cleanup_runs(self):
+    def test_child_read_failure_is_reported_and_parent_cleanup_runs(self):
         cv2 = self.make_cv2()
-        camera = FakeCamera(read_failure=True)
-        holistic = FakeHolistic()
+        holistic_factory = Mock(return_value=FakeHolistic())
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
-            holistic_factory=Mock(return_value=holistic),
+            holistic_factory=holistic_factory,
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
-        self.assertTrue(holistic.closed)
+        result, _capture = self.run_session(session, error="read")
+        self.assertEqual(result, 1)
+        self.assertTrue(holistic_factory.return_value.closed)
         cv2.destroyAllWindows.assert_called_once()
 
     def test_mediapipe_receives_unmirrored_frame_and_preview_stays_mirrored(self):
@@ -148,13 +392,11 @@ class LiveISLWebcamTests(unittest.TestCase):
         feature_extractor = FakeFeatureExtractor()
         factory = Mock(return_value=holistic)
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=factory,
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[0.0, 0.0]),
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 0)
+        self.assertEqual(self.run_session(session, [frame], timestamps=[0.0])[0], 0)
         cv2.flip.assert_called_once_with(frame, 1)
         cv2.cvtColor.assert_called_once_with(frame, cv2.COLOR_BGR2RGB)
         np.testing.assert_array_equal(holistic.processed[0], frame)
@@ -170,6 +412,104 @@ class LiveISLWebcamTests(unittest.TestCase):
             "min_tracking_confidence": 0.5,
         })
 
+    def test_anatomical_hand_overlay_is_color_coded_and_does_not_change_features(self):
+        cv2 = self.make_cv2()
+        frame = np.zeros((300, 800, 3), dtype=np.uint8)
+        left = SimpleNamespace(
+            landmark=[
+                SimpleNamespace(x=0.2, y=0.3, z=-0.1)
+                for _ in range(21)
+            ]
+        )
+        right = SimpleNamespace(
+            landmark=[
+                SimpleNamespace(x=0.7, y=0.6, z=0.1)
+                for _ in range(21)
+            ]
+        )
+        original_coordinates = [
+            (landmark.x, landmark.y, landmark.z)
+            for hand_landmarks in (left, right)
+            for landmark in hand_landmarks.landmark
+        ]
+        results = SimpleNamespace(
+            pose_landmarks=None,
+            left_hand_landmarks=left,
+            right_hand_landmarks=right,
+            multi_handedness=[
+                SimpleNamespace(
+                    classification=[SimpleNamespace(label="Left", score=0.91)]
+                ),
+                SimpleNamespace(
+                    classification=[SimpleNamespace(label="Right", score=0.84)]
+                ),
+            ],
+        )
+        camera = FakeCamera(frames=[frame])
+        holistic = FakeHolistic(results)
+        feature_callback_vectors = []
+        extractor = LiveISLFeatureExtractor()
+        drawn_hand_count = 0
+
+        def draw_on_preview(
+            image,
+            landmarks,
+            _connections,
+            *,
+            landmark_drawing_spec,
+            connection_drawing_spec,
+        ):
+            nonlocal drawn_hand_count
+            del connection_drawing_spec
+            image[250, drawn_hand_count, :] = landmark_drawing_spec.color
+            drawn_hand_count += 1
+
+        self.drawing_utils.draw_landmarks.side_effect = draw_on_preview
+        session = LiveISLWebcamSession(
+            holistic_factory=Mock(return_value=holistic),
+            feature_extractor_factory=Mock(return_value=extractor),
+            feature_callback=lambda vector: feature_callback_vectors.append(vector.copy()),
+            cv2_module=cv2,
+        )
+
+        self.assertEqual(self.run_session(session, [frame], timestamps=[0.0])[0], 0)
+
+        draw_calls = self.drawing_utils.draw_landmarks.call_args_list
+        self.assertEqual(len(draw_calls), 2)
+        self.assertIs(draw_calls[0].args[1], left)
+        self.assertIs(draw_calls[1].args[1], right)
+        self.assertEqual(
+            [
+                call.kwargs["landmark_drawing_spec"].color
+                for call in draw_calls
+            ],
+            [(0, 220, 80), (255, 100, 220)],
+        )
+        self.assertEqual(
+            [
+                (landmark.x, landmark.y, landmark.z)
+                for hand_landmarks in (left, right)
+                for landmark in hand_landmarks.landmark
+            ],
+            original_coordinates,
+        )
+        self.assertEqual(len(feature_callback_vectors), 1)
+        np.testing.assert_array_equal(
+            session.latest_feature_vector,
+            feature_callback_vectors[0],
+        )
+        np.testing.assert_allclose(feature_callback_vectors[0][42:45], [0.2, 0.3, -0.1])
+        np.testing.assert_allclose(feature_callback_vectors[0][105:108], [0.7, 0.6, 0.1])
+        np.testing.assert_array_equal(feature_callback_vectors[0][183:185], [1.0, 1.0])
+
+        displayed_frame = cv2.imshow.call_args.args[1]
+        np.testing.assert_array_equal(displayed_frame[250, -1], [0, 220, 80])
+        np.testing.assert_array_equal(displayed_frame[250, -2], [255, 100, 220])
+        self.assertIn(
+            "Raw MP labels/scores: Left 0.91 | Right 0.84",
+            [call.args[1] for call in cv2.putText.call_args_list],
+        )
+
     def test_unmirrored_handedness_and_feature_timestamps_are_forwarded(self):
         cv2 = self.make_cv2()
         camera = FakeCamera(frames=[np.zeros((8, 8, 3), dtype=np.uint8)])
@@ -182,10 +522,8 @@ class LiveISLWebcamTests(unittest.TestCase):
         ))
         feature_extractor = FakeFeatureExtractor()
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[10.0, 10.1]),
             cv2_module=cv2,
         )
         with patch("preprocessing.video.live_isl_webcam.normalize_holistic_hands") as normalize:
@@ -193,7 +531,7 @@ class LiveISLWebcamTests(unittest.TestCase):
                 anatomical_left_hand=left,
                 anatomical_right_hand=right,
             )
-            session.run()
+            self.run_session(session, camera.frames, timestamps=[10.1])
         normalize.assert_called_once_with(left, right, mirrored_input=False)
         session.feature_extractor_factory.assert_called_once_with(mirrored_input=False)
         self.assertEqual(feature_extractor.calls[0][1], 10.1)
@@ -220,15 +558,77 @@ class LiveISLWebcamTests(unittest.TestCase):
             self.assertFalse(probe.is_alive())
 
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=FakeHolistic()),
             feature_extractor_factory=Mock(return_value=extractor),
-            monotonic=Mock(side_effect=[0.0, 0.0]),
             sample_callback=sample_callback,
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 0)
+        self.assertEqual(
+            self.run_session(session, camera.frames, timestamps=[0.0])[0],
+            0,
+        )
         self.assertEqual(lock_was_available, [False])
+
+    def test_synchronous_reset_contention_fails_webcam_closed_without_deadlock(self):
+        cv2 = self.make_cv2()
+        extractor = FakeFeatureExtractor()
+        coordinator = LiveISLInferenceCoordinator(
+            object(),
+            feature_extractor=extractor,
+            window_size=1,
+            warmup_frames=1,
+        )
+        sample_entered = threading.Event()
+        gate_owned = threading.Event()
+        reset_finished = threading.Event()
+        reset_errors = []
+        submission_errors = []
+
+        def reset_while_gate_owned():
+            self.assertTrue(sample_entered.wait(timeout=2))
+            coordinator.delivery_gate.acquire()
+            gate_owned.set()
+            try:
+                coordinator.reset()
+            except Exception as exc:
+                reset_errors.append(exc)
+            finally:
+                coordinator.delivery_gate.release()
+                reset_finished.set()
+
+        def submit_sample(vector, sample_index, timestamp):
+            sample_entered.set()
+            self.assertTrue(gate_owned.wait(timeout=2))
+            try:
+                coordinator.on_sample(vector, sample_index, timestamp)
+            except CoordinatorSubmissionBusyError as exc:
+                submission_errors.append(exc)
+                raise
+
+        session = LiveISLWebcamSession(
+            holistic_factory=Mock(return_value=FakeHolistic()),
+            feature_extractor_factory=lambda **_kwargs: extractor,
+            sample_callback=submit_sample,
+            preview=False,
+            cv2_module=cv2,
+        )
+        reset_thread = threading.Thread(target=reset_while_gate_owned)
+        reset_thread.start()
+
+        result, capture = self.run_session(
+            session,
+            [np.zeros((8, 8, 3), dtype=np.uint8)],
+            timestamps=[1.0],
+        )
+
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        self.assertTrue(reset_finished.wait(timeout=2))
+        reset_thread.join(timeout=1)
+        self.assertFalse(reset_thread.is_alive())
+        self.assertEqual(reset_errors, [])
+        self.assertEqual(len(submission_errors), 1)
+        self.assertEqual(extractor.reset_count, 1)
 
     def test_request_stop_exits_capture_loop_cleanly(self):
         cv2 = self.make_cv2()
@@ -243,19 +643,23 @@ class LiveISLWebcamTests(unittest.TestCase):
             session_holder["session"].request_stop()
 
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=FakeHolistic()),
             feature_extractor_factory=Mock(return_value=extractor),
             sample_callback=stop_after_sample,
             preview=False,
-            monotonic=Mock(side_effect=[0.0, 0.0]),
             cv2_module=cv2,
         )
         session_holder["session"] = session
 
-        self.assertEqual(session.run(), 0)
+        self.assertEqual(
+            self.run_session(
+                session,
+                camera.frames,
+                timestamps=[0.0, 0.05, 0.1],
+            )[0],
+            0,
+        )
         self.assertEqual(len(extractor.calls), 1)
-        self.assertTrue(camera.released)
 
     def test_sampling_is_not_duplicated_and_indices_are_consecutive(self):
         cv2 = self.make_cv2()
@@ -267,18 +671,169 @@ class LiveISLWebcamTests(unittest.TestCase):
         holistic = FakeHolistic()
         feature_extractor = FakeFeatureExtractor()
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[100.0, 100.0, 100.05, 100.10, 100.30]),
             cv2_module=cv2,
         )
-        session.run()
+        self.run_session(
+            session,
+            camera.frames,
+            timestamps=[100.0, 100.05, 100.10, 100.30],
+        )
         timestamps = [call[1] for call in feature_extractor.calls]
         indices = [call[2] for call in feature_extractor.calls]
         self.assertEqual(indices, list(range(len(indices))))
         self.assertEqual(len(timestamps), len(set(timestamps)))
         self.assertGreaterEqual(len(timestamps), 2)
+
+    def test_delayed_sample_sets_next_deadline_after_actual_acceptance(self):
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            [10.0, 10.21, 10.35, 10.41, 10.61],
+        )
+
+        self.assertEqual(
+            self.run_session(
+                session,
+                _camera.frames,
+                timestamps=[10.0, 10.21, 10.35, 10.41, 10.61],
+            )[0],
+            0,
+        )
+        accepted = [call[1] for call in extractor.calls]
+        self.assertEqual(accepted, [10.0, 10.21, 10.41, 10.61])
+        for earlier, later in zip(accepted, accepted[1:]):
+            self.assertGreaterEqual(later - earlier, 0.20 - 1e-9)
+
+    def test_regular_200ms_frames_follow_the_deadline_schedule(self):
+        callback = Mock()
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            [10.0, 10.05, 10.10, 10.15, 10.20, 10.25, 10.30, 10.35, 10.40],
+            sample_callback=callback,
+        )
+
+        self.assertEqual(
+            self.run_session(
+                session,
+                _camera.frames,
+                timestamps=[10.0, 10.05, 10.10, 10.15, 10.20, 10.25, 10.30, 10.35, 10.40],
+            )[0],
+            0,
+        )
+        self.assertEqual([call[1] for call in extractor.calls], [10.0, 10.20, 10.40])
+        self.assertEqual([call[2] for call in extractor.calls], [0, 1, 2])
+        self.assertEqual(
+            [call.args[2] for call in callback.call_args_list],
+            [10.0, 10.20, 10.40],
+        )
+
+    def test_repeated_processing_delays_do_not_shift_deadline_phase(self):
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            [
+                10.0, 10.05, 10.10, 10.15, 10.23,
+                10.30, 10.35, 10.40, 10.45, 10.50, 10.55,
+                10.63, 10.70, 10.75, 10.80,
+            ]
+        )
+
+        self.assertEqual(
+            self.run_session(
+                session,
+                _camera.frames,
+                timestamps=[
+                    10.0, 10.05, 10.10, 10.15, 10.23,
+                    10.30, 10.35, 10.40, 10.45, 10.50, 10.55,
+                    10.63, 10.70, 10.75, 10.80,
+                ],
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [10.0, 10.23, 10.45, 10.70],
+        )
+
+    def test_long_cycle_emits_once_and_skips_missed_deadlines(self):
+        callback = Mock()
+        session, _camera, holistic, extractor = self.make_timestamped_session(
+            [20.0, 21.05, 21.06, 21.19, 21.21, 21.25],
+            sample_callback=callback,
+        )
+
+        self.assertEqual(
+            self.run_session(
+                session,
+                _camera.frames,
+                timestamps=[20.0, 21.05, 21.06, 21.19, 21.21, 21.25],
+            )[0],
+            0,
+        )
+        self.assertEqual([call[1] for call in extractor.calls], [20.0, 21.05, 21.25])
+        self.assertEqual([call[2] for call in extractor.calls], [0, 1, 2])
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1, 5],
+        )
+        self.assertEqual(len({call[0].frame_id for call in extractor.calls}), 3)
+        self.assertEqual(
+            [call.args[2] for call in callback.call_args_list],
+            [20.0, 21.05, 21.25],
+        )
+        self.assertEqual(len(holistic.processed), 6)
+        self.assertEqual(
+            [int(frame[0, 0, 0]) for frame in holistic.processed],
+            list(range(6)),
+        )
+
+    def test_each_run_starts_a_fresh_deadline_and_sample_index_sequence(self):
+        cv2 = self.make_cv2()
+        cv2.waitKey.side_effect = [0, 0, ord("q"), 0, 0, ord("q")]
+        cameras = [
+            FakeCamera(frames=[
+                np.full((8, 8, 3), frame_index, dtype=np.uint8)
+                for frame_index in range(3)
+            ]),
+            FakeCamera(frames=[
+                np.full((8, 8, 3), frame_index + 10, dtype=np.uint8)
+                for frame_index in range(3)
+            ]),
+        ]
+        holistics = [FrameTrackingHolistic(), FrameTrackingHolistic()]
+        extractors = [FakeFeatureExtractor(), FakeFeatureExtractor()]
+        callback = Mock()
+        session_end = Mock()
+        session = LiveISLWebcamSession(
+            holistic_factory=Mock(side_effect=holistics),
+            feature_extractor_factory=Mock(side_effect=extractors),
+            sample_callback=callback,
+            session_end_callback=session_end,
+            cv2_module=cv2,
+        )
+
+        self.assertEqual(
+            self.run_session(
+                session,
+                cameras[0].frames,
+                timestamps=[100.0, 100.2, 100.3],
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_session(
+                session,
+                cameras[1].frames,
+                timestamps=[100.3, 100.5, 100.6],
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            [[call[2] for call in extractor.calls] for extractor in extractors],
+            [[0, 1], [0, 1]],
+        )
+        self.assertEqual(
+            [call.args[2] for call in callback.call_args_list],
+            [100.0, 100.2, 100.3, 100.5],
+        )
+        self.assertEqual(session_end.call_count, 2)
 
     def test_feature_output_is_shape_356_float32_and_exposed(self):
         cv2 = self.make_cv2()
@@ -287,14 +842,12 @@ class LiveISLWebcamTests(unittest.TestCase):
         feature_extractor = FakeFeatureExtractor()
         callback = Mock()
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             feature_extractor_factory=Mock(return_value=feature_extractor),
-            monotonic=Mock(side_effect=[0.0, 0.0]),
             feature_callback=callback,
             cv2_module=cv2,
         )
-        session.run()
+        self.run_session(session, camera.frames, timestamps=[0.0])
         vector = session.latest_feature_vector
         self.assertIsNotNone(vector)
         assert vector is not None
@@ -303,6 +856,24 @@ class LiveISLWebcamTests(unittest.TestCase):
         callback.assert_called_once()
         np.testing.assert_array_equal(callback.call_args.args[0], vector)
 
+    def test_feature_history_is_bounded_and_lifetime_count_is_exact(self):
+        timestamps = [index * 0.21 for index in range(27)]
+        session, camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+            feature_history_capacity=25,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(session.feature_sample_count, 27)
+        self.assertEqual(len(session.feature_vectors), 25)
+        self.assertEqual([call[2] for call in extractor.calls], list(range(27)))
+
     def test_exception_during_processing_still_cleans_up(self):
         cv2 = self.make_cv2()
         camera = FakeCamera(frames=[np.zeros((8, 8, 3), dtype=np.uint8)])
@@ -310,13 +881,14 @@ class LiveISLWebcamTests(unittest.TestCase):
         session_end = Mock()
         holistic.process = Mock(side_effect=RuntimeError("synthetic failure"))
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             session_end_callback=session_end,
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
+        self.assertEqual(
+            self.run_session(session, camera.frames, timestamps=[0.0])[0],
+            1,
+        )
         self.assertTrue(holistic.closed)
         session_end.assert_called_once()
         cv2.destroyAllWindows.assert_called_once()
@@ -327,13 +899,162 @@ class LiveISLWebcamTests(unittest.TestCase):
         holistic = FakeHolistic()
         holistic.close = Mock(side_effect=RuntimeError("close failure"))
         session = LiveISLWebcamSession(
-            camera_factory=Mock(return_value=camera),
             holistic_factory=Mock(return_value=holistic),
             cv2_module=cv2,
         )
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
+        self.assertEqual(
+            self.run_session(session, camera.frames, timestamps=[0.0])[0],
+            1,
+        )
         cv2.destroyAllWindows.assert_called_once()
+
+    def test_camera_release_failure_marks_webcam_session_failed(self):
+        release_error = "RuntimeError: synthetic camera release failure"
+
+        class ReleaseFailureCapture:
+            def __init__(self):
+                self.frames = SimpleNamespace(get=lambda timeout=None: None)
+                self.shutdown_diagnostic = SimpleNamespace(
+                    camera_release_error=release_error
+                )
+                self.stopped = False
+
+            def start(self):
+                pass
+
+            def request_stop(self):
+                self.stopped = True
+
+            def check_error(self):
+                return None
+
+            @property
+            def is_alive(self):
+                return False
+
+            @property
+            def is_stopped(self):
+                return self.stopped
+
+        capture = ReleaseFailureCapture()
+        session = LiveISLWebcamSession(
+            preview=False,
+            holistic_factory=Mock(return_value=FakeHolistic()),
+            feature_extractor_factory=Mock(return_value=FakeFeatureExtractor()),
+            cv2_module=self.make_cv2(),
+        )
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture,
+        ):
+            result = session.run()
+
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        self.assertEqual(
+            session.cleanup_failures,
+            [f"Camera release failed: {release_error}"],
+        )
+
+    def test_forced_termination_without_release_confirmation_fails_webcam_session(self):
+        class ForcedCapture:
+            def __init__(self):
+                self.frames = SimpleNamespace(get=lambda timeout=None: None)
+                self.shutdown_diagnostic = SimpleNamespace(
+                    termination_outcome="forced",
+                    camera_release_status="unknown",
+                    camera_release_error=None,
+                )
+                self.stopped = False
+
+            def start(self):
+                pass
+
+            def request_stop(self):
+                self.stopped = True
+
+            def check_error(self):
+                return None
+
+            @property
+            def is_alive(self):
+                return False
+
+            @property
+            def is_stopped(self):
+                return self.stopped
+
+        capture = ForcedCapture()
+        session = LiveISLWebcamSession(
+            preview=False,
+            holistic_factory=Mock(return_value=FakeHolistic()),
+            feature_extractor_factory=lambda **_kwargs: FakeFeatureExtractor(),
+            cv2_module=self.make_cv2(),
+        )
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture,
+        ):
+            result = session.run()
+
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        self.assertEqual(
+            session.cleanup_failures,
+            [
+                "Capture process required forced termination",
+                "Camera release was not confirmed by the capture child "
+                "(status=unknown)"
+            ],
+        )
+
+    def test_forced_termination_with_confirmed_release_fails_webcam_session(self):
+        class ForcedCapture:
+            def __init__(self):
+                self.frames = SimpleNamespace(get=lambda timeout=None: None)
+                self.shutdown_diagnostic = SimpleNamespace(
+                    termination_outcome="forced",
+                    camera_release_status="confirmed",
+                    camera_release_error=None,
+                )
+                self.stopped = False
+
+            def start(self):
+                pass
+
+            def request_stop(self):
+                self.stopped = True
+
+            def check_error(self):
+                return None
+
+            @property
+            def is_alive(self):
+                return False
+
+            @property
+            def is_stopped(self):
+                return self.stopped
+
+        capture = ForcedCapture()
+        session = LiveISLWebcamSession(
+            preview=False,
+            holistic_factory=Mock(return_value=FakeHolistic()),
+            feature_extractor_factory=lambda **_kwargs: FakeFeatureExtractor(),
+            cv2_module=self.make_cv2(),
+        )
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture,
+        ):
+            result = session.run()
+
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        self.assertIn(
+            "Capture process required forced termination",
+            session.cleanup_failures,
+        )
 
     def test_run_convenience_function(self):
         sample_callback = Mock()

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from preprocessing.video.live_isl_webcam import LiveISLWebcamSession
+from preprocessing.video.live_camera_capture import CapturedFrame
 from training.isl_lstm.live_coordinator import (
+    ConcurrentSampleProducerError,
+    CoordinatorSubmissionBusyError,
     CoordinatedPrediction,
     LiveISLInferenceCoordinator,
 )
@@ -97,13 +102,16 @@ class FakeFeatureExtractor:
     def __init__(self):
         self.reset_count = 0
         self._has_previous = False
+        self.mirrored_inputs = []
+        self.state_lock = threading.RLock()
 
     def reset(self):
-        self.reset_count += 1
-        self._has_previous = False
+        with self.state_lock:
+            self.reset_count += 1
+            self._has_previous = False
 
     def extract_frame(self, _results, _timestamp, sample_index, *, mirrored_input):
-        assert mirrored_input
+        self.mirrored_inputs.append(mirrored_input)
         vector = feature_vector(sample_index, motion=self._has_previous)
         self._has_previous = True
         return vector
@@ -120,6 +128,71 @@ def make_coordinator(inference, **kwargs):
 
 
 class LiveISLInferenceCoordinatorTests(unittest.TestCase):
+    def test_synchronous_submission_fails_closed_in_reset_lock_inversion(self):
+        coordinator, extractor = make_coordinator(
+            FakeInference(),
+            window_size=1,
+            warmup_frames=1,
+        )
+        gate_owned = threading.Event()
+        reset_finished = threading.Event()
+        reset_errors = []
+
+        def reset_while_gate_owned():
+            coordinator.delivery_gate.acquire()
+            gate_owned.set()
+            try:
+                coordinator.reset()
+            except Exception as exc:
+                reset_errors.append(exc)
+            finally:
+                coordinator.delivery_gate.release()
+                reset_finished.set()
+
+        extractor.state_lock.acquire()
+        reset_thread = threading.Thread(target=reset_while_gate_owned)
+        reset_thread.start()
+        try:
+            self.assertTrue(gate_owned.wait(timeout=2))
+            with self.assertRaises(CoordinatorSubmissionBusyError):
+                coordinator.on_sample(feature_vector(0), 0, 1.0)
+        finally:
+            extractor.state_lock.release()
+
+        self.assertTrue(reset_finished.wait(timeout=2))
+        reset_thread.join(timeout=1)
+        self.assertFalse(reset_thread.is_alive())
+        self.assertEqual(reset_errors, [])
+        self.assertEqual(coordinator.buffered_sample_indices, ())
+
+    def test_synchronous_coordinator_rejects_a_second_sample_producer(self):
+        coordinator, _extractor = make_coordinator(
+            FakeInference(),
+            window_size=2,
+            warmup_frames=2,
+        )
+        coordinator.on_sample(feature_vector(0), 0, 1.0)
+        producer_finished = threading.Event()
+        producer_errors = []
+
+        def submit_from_second_producer():
+            try:
+                coordinator.on_sample(feature_vector(1), 1, 1.2)
+            except Exception as exc:
+                producer_errors.append(exc)
+            finally:
+                producer_finished.set()
+
+        producer = threading.Thread(target=submit_from_second_producer)
+        producer.start()
+        self.assertTrue(producer_finished.wait(timeout=2))
+        producer.join(timeout=1)
+
+        self.assertFalse(producer.is_alive())
+        self.assertEqual(len(producer_errors), 1)
+        self.assertIsInstance(producer_errors[0], ConcurrentSampleProducerError)
+        self.assertEqual(coordinator.newest_processed_sample_index, 0)
+
     def test_warmup_and_inference_interval_schedule_predictions(self):
         inference = FakeInference()
         delivered = []
@@ -153,6 +226,7 @@ class LiveISLInferenceCoordinatorTests(unittest.TestCase):
             FakeInference(),
             window_size=1,
             warmup_frames=1,
+            inference_interval_seconds=0.1,
         )
         prediction = coordinator.on_sample(feature_vector(4), 4, 1.0)
         self.assertIsNotNone(prediction)
@@ -161,6 +235,22 @@ class LiveISLInferenceCoordinatorTests(unittest.TestCase):
         self.assertFalse(prediction.is_stale(4))
         self.assertTrue(prediction.is_stale(5))
         self.assertEqual(coordinator.newest_processed_sample_index, 4)
+
+    def test_current_and_older_predictions_use_newest_same_generation_sample(self):
+        coordinator, _extractor = make_coordinator(
+            FakeInference(),
+            window_size=1,
+            warmup_frames=1,
+            inference_interval_seconds=0.1,
+        )
+        older = coordinator.on_sample(feature_vector(4), 4, 1.0)
+        assert older is not None
+        coordinator.on_sample(feature_vector(5), 5, 1.21)
+
+        self.assertTrue(older.is_stale(coordinator.newest_processed_sample_index))
+        current = coordinator.on_sample(feature_vector(6), 6, 1.42)
+        assert current is not None
+        self.assertFalse(current.is_stale(coordinator.newest_processed_sample_index))
 
     def test_window_keeps_order_and_caps_at_configured_maximum(self):
         inference = FakeInference()
@@ -261,7 +351,7 @@ class LiveISLInferenceCoordinatorTests(unittest.TestCase):
             inference_interval_seconds=0.1,
         )
         result = coordinator.on_sample(feature_vector(0), 0, 1.0)
-        self.assertIs(result.prediction, inference.result)
+        self.assertIsNone(result)
         self.assertEqual(len(inference.calls), 1)
         self.assertEqual(inference.max_active_calls, 1)
         self.assertEqual(coordinator.buffered_sample_indices, (1,))
@@ -293,26 +383,61 @@ class LiveISLInferenceCoordinatorTests(unittest.TestCase):
             inference_interval_seconds=0.1,
         )
         frames = [np.zeros((4, 4, 3), dtype=np.uint8) for _ in range(3)]
-        camera = FakeCamera(frames)
         holistic = FakeHolistic()
         cv2 = SimpleNamespace(
             flip=lambda frame, _direction: frame,
             cvtColor=lambda frame, _conversion: frame,
             COLOR_BGR2RGB=1,
         )
+        captured_frames = [
+            CapturedFrame(frame, frame_id, timestamp, 0)
+            for frame_id, (frame, timestamp) in enumerate(
+                zip(frames, (1.0, 1.21, 1.42))
+            )
+        ]
+        capture_state = {"stopped": False}
+
+        class Frames:
+            def get(self, timeout=None):
+                del timeout
+                return captured_frames.pop(0) if captured_frames else None
+
+        class CaptureStub:
+            frames = Frames()
+
+            def start(self):
+                return None
+
+            def request_stop(self):
+                capture_state["stopped"] = True
+
+            def check_error(self):
+                return (
+                    "synthetic camera read failure"
+                    if not captured_frames
+                    else None
+                )
+
+            @property
+            def is_alive(self):
+                return bool(captured_frames)
+
+        capture_stub = CaptureStub()
         session = LiveISLWebcamSession(
-            camera_factory=lambda _index: camera,
             holistic_factory=lambda **_config: holistic,
             feature_extractor_factory=lambda **_kwargs: extractor,
-            monotonic=iter((1.0, 1.0, 1.21, 1.42)).__next__,
             preview=False,
             sample_callback=coordinator.on_sample,
             session_end_callback=coordinator.reset,
             cv2_module=cv2,
         )
 
-        self.assertEqual(session.run(), 1)
-        self.assertTrue(camera.released)
+        with patch(
+            "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
+            return_value=capture_stub,
+        ):
+            self.assertEqual(session.run(), 1)
+        self.assertTrue(capture_state["stopped"])
         self.assertTrue(holistic.closed)
         self.assertEqual(coordinator.buffered_sample_indices, ())
         rolling_call = inference.calls[-1]
@@ -320,6 +445,7 @@ class LiveISLInferenceCoordinatorTests(unittest.TestCase):
         self.assertEqual(rolling_call["first_sample_index"], 1)
         self.assertEqual(delivered[-1].window_end_sample_index, 2)
         self.assertEqual(extractor.reset_count, 1)
+        self.assertEqual(extractor.mirrored_inputs, [False, False, False])
 
     def test_prediction_callback_exception_resets_both_components(self):
         extractor = FakeFeatureExtractor()

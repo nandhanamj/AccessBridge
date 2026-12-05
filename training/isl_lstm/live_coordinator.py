@@ -33,6 +33,14 @@ class ResettableFeatureExtractor(Protocol):
     def reset(self) -> None: ...
 
 
+class CoordinatorSubmissionBusyError(RuntimeError):
+    """Raised when synchronous submission would block behind delivery/reset."""
+
+
+class ConcurrentSampleProducerError(RuntimeError):
+    """Raised when a synchronous coordinator is used by multiple producers."""
+
+
 @dataclass(frozen=True)
 class _Sample:
     feature: np.ndarray
@@ -46,6 +54,7 @@ class CoordinatedPrediction:
 
     prediction: LivePrediction
     window_end_sample_index: int
+    generation: int | None = None
 
     def is_stale(self, newest_processed_sample_index: int) -> bool:
         if (
@@ -77,6 +86,8 @@ class LiveISLInferenceCoordinator:
     Pass ``on_sample`` as the webcam session's metadata callback and configure
     ``session_end_callback=reset``. The same feature-extractor instance must be
     supplied here and returned by the webcam's feature-extractor factory.
+    Synchronous ``on_sample`` has one producer thread and fails fast if delivery
+    or reset owns the gate; async callers must submit through the worker.
     """
 
     def __init__(
@@ -120,8 +131,11 @@ class LiveISLInferenceCoordinator:
         self._last_sample_timestamp: float | None = None
         self._last_inference_timestamp: float | None = None
         self._state_lock = threading.RLock()
+        self._delivery_gate = threading.RLock()
         self._inference_lock = threading.Lock()
         self._generation = 0
+        self._synchronous_producer_thread_id: int | None = None
+        self._async_dispatch_enabled = False
 
     def set_async_callbacks(
         self,
@@ -144,21 +158,23 @@ class LiveISLInferenceCoordinator:
                 )
             self._inference_window_callback = window_callback
             self._reset_observer = reset_observer
+            self._async_dispatch_enabled = True
 
     def reset(self) -> None:
         """Reset both this coordinator and its shared feature extractor."""
         observer = None
         extractor_lock = getattr(self.feature_extractor, "state_lock", None)
         guard = extractor_lock if extractor_lock is not None else nullcontext()
-        try:
-            with guard:
-                with self._state_lock:
-                    self._clear_locked()
-                    observer = self._reset_observer
-                    self.feature_extractor.reset()
-        finally:
-            if observer is not None:
-                observer()
+        with self._delivery_gate:
+            try:
+                with guard:
+                    with self._state_lock:
+                        self._clear_locked()
+                        observer = self._reset_observer
+                        self.feature_extractor.reset()
+            finally:
+                if observer is not None:
+                    observer()
 
     def _clear_locked(self) -> None:
         self._samples.clear()
@@ -168,13 +184,90 @@ class LiveISLInferenceCoordinator:
         self._last_inference_timestamp = None
         self._generation += 1
 
+    @property
+    def delivery_gate(self):
+        """Serialize sample acceptance and callback-start delivery transactions."""
+        return self._delivery_gate
+
+    def prediction_is_current(
+        self,
+        prediction: CoordinatedPrediction,
+    ) -> bool:
+        """Check freshness as a preflight; this does not reserve delivery."""
+        with self._state_lock:
+            if (
+                prediction.generation is not None
+                and prediction.generation != self._generation
+            ):
+                return False
+            return self._last_sample_index == prediction.window_end_sample_index
+
+    def try_reserve_prediction_delivery(
+        self,
+        prediction: CoordinatedPrediction,
+    ) -> bool:
+        """Validate delivery while the caller holds delivery_gate.
+
+        A successful check is the callback-start linearization point only when
+        the caller retains delivery_gate through invocation of the callback.
+        Sample acceptance and reset use the same gate, so neither can pass this
+        check and overtake callback start.
+        """
+        with self._state_lock:
+            if (
+                prediction.generation is not None
+                and prediction.generation != self._generation
+            ):
+                return False
+            return self._last_sample_index == prediction.window_end_sample_index
+
     def on_sample(
         self,
         feature_vector: np.ndarray,
         sample_index: int,
         timestamp: float,
     ) -> CoordinatedPrediction | None:
-        """Accept one webcam sample and return a prediction when scheduled."""
+        """Accept one synchronous sample from the sequence's sole producer.
+
+        The gate acquisition is deliberately nonblocking: webcam submission
+        runs while holding the shared extractor lock, whereas reset may own
+        this gate while waiting for that lock. A contention error fails the
+        synchronous session closed rather than participating in that cycle.
+        """
+        if not self._delivery_gate.acquire(blocking=False):
+            raise CoordinatorSubmissionBusyError(
+                "Synchronous sample submission overlapped coordinator delivery or reset"
+            )
+        try:
+            with self._state_lock:
+                if self._async_dispatch_enabled:
+                    raise RuntimeError(
+                        "Async samples must be submitted through the inference worker"
+                    )
+                current_thread_id = threading.get_ident()
+                if self._synchronous_producer_thread_id is None:
+                    self._synchronous_producer_thread_id = current_thread_id
+                elif self._synchronous_producer_thread_id != current_thread_id:
+                    raise ConcurrentSampleProducerError(
+                        "Synchronous coordinator samples require one producer thread"
+                    )
+            try:
+                return self._process_sample(feature_vector, sample_index, timestamp)
+            except Exception:
+                self.reset()
+                raise
+        finally:
+            self._delivery_gate.release()
+
+    def _on_async_sample(
+        self,
+        feature_vector: np.ndarray,
+        sample_index: int,
+        timestamp: float,
+    ) -> CoordinatedPrediction | None:
+        """Accept a sample already serialized by the async worker."""
+        if not self._async_dispatch_enabled:
+            raise RuntimeError("Async sample dispatch has not been configured")
         try:
             return self._process_sample(feature_vector, sample_index, timestamp)
         except Exception:
@@ -303,11 +396,25 @@ class LiveISLInferenceCoordinator:
         with self._state_lock:
             if generation != self._generation:
                 return None
+            newest = self._last_sample_index
+            if newest is not None and newest > window_end_sample_index:
+                return None
         coordinated_prediction = CoordinatedPrediction(
             prediction=prediction,
             window_end_sample_index=window_end_sample_index,
+            generation=generation,
         )
         if self.prediction_callback is not None:
+            with self._state_lock:
+                if (
+                    generation != self._generation
+                    or (
+                        self._last_sample_index is not None
+                        and self._last_sample_index
+                        > window_end_sample_index
+                    )
+                ):
+                    return None
             self.prediction_callback(coordinated_prediction)
         return coordinated_prediction
 
@@ -322,3 +429,9 @@ class LiveISLInferenceCoordinator:
         """Return the latest accepted sample index for stale-result checks."""
         with self._state_lock:
             return self._last_sample_index
+
+    @property
+    def generation(self) -> int:
+        """Return the current sample-generation token."""
+        with self._state_lock:
+            return self._generation

@@ -81,6 +81,29 @@ class LiveISLFeatureExtractorTests(unittest.TestCase):
         np.testing.assert_array_equal(vector[105:168], np.zeros(63))
         np.testing.assert_array_equal(vector[183:185], [0.0, 0.0])
 
+    def test_hand_detection_recovery_does_not_bridge_missing_sample(self) -> None:
+        extractor = LiveISLFeatureExtractor()
+        extractor.extract_frame(
+            holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0
+        )
+        missing = extractor.extract_frame(
+            holistic(pose_value=pose(), left=None, right=hand(0.1)), 0.2, 1
+        )
+        recovered = extractor.extract_frame(
+            holistic(pose_value=pose(), left=hand(0.8), right=hand(0.2)), 0.4, 2
+        )
+        consecutive = extractor.extract_frame(
+            holistic(pose_value=pose(), left=hand(1.0), right=hand(0.3)), 0.6, 3
+        )
+
+        self.assertEqual(missing[183], 0.0)
+        self.assertEqual(missing[354], 0.0)
+        self.assertEqual(recovered[183], 1.0)
+        self.assertEqual(recovered[354], 0.0)
+        self.assertEqual(recovered[227], 0.0)
+        self.assertEqual(consecutive[354], 1.0)
+        self.assertAlmostEqual(float(consecutive[227]), 0.2, places=6)
+
     def test_first_frame_motion_is_zero(self) -> None:
         vector = LiveISLFeatureExtractor().extract_frame(
             holistic(pose_value=pose(), left=hand(), right=hand()), 10.0, 7
