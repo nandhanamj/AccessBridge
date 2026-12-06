@@ -13,6 +13,7 @@ import numpy as np
 
 from preprocessing.features.live_isl_feature_extractor import LiveISLFeatureExtractor
 from preprocessing.video.live_camera_capture import CapturedFrame, CaptureStartupError
+from preprocessing.video.extract_isl_frames import select_samples
 from preprocessing.video.live_isl_webcam import LiveISLWebcamSession, run_live_isl_webcam
 from training.isl_lstm.live_coordinator import (
     CoordinatorSubmissionBusyError,
@@ -42,10 +43,17 @@ class FakeCamera:
 
 
 class ScriptedCapture:
-    def __init__(self, frames=(), *, error=None):
+    def __init__(self, frames=(), *, error=None, frame_ids=None):
+        frame_list = list(frames)
+        if frame_ids is None:
+            frame_ids = range(len(frame_list))
+        else:
+            frame_ids = list(frame_ids)
+            if len(frame_ids) != len(frame_list):
+                raise ValueError("frame_ids must match the number of frames")
         self._frames = [
             CapturedFrame(frame, frame_id, timestamp, 0)
-            for frame_id, (frame, timestamp) in enumerate(frames)
+            for frame_id, (frame, timestamp) in zip(frame_ids, frame_list)
         ]
         self.frames = self._Frames(self)
         self.error = error
@@ -166,11 +174,23 @@ class LiveISLWebcamTests(unittest.TestCase):
         )
         return cv2
 
-    def run_session(self, session, frames=(), *, timestamps=None, error=None):
+    def run_session(
+        self,
+        session,
+        frames=(),
+        *,
+        timestamps=None,
+        frame_ids=None,
+        error=None,
+    ):
         frame_list = list(frames)
         if timestamps is None:
             timestamps = [float(index) for index in range(len(frame_list))]
-        capture = ScriptedCapture(zip(frame_list, timestamps), error=error)
+        capture = ScriptedCapture(
+            zip(frame_list, timestamps),
+            error=error,
+            frame_ids=frame_ids,
+        )
         with patch(
             "preprocessing.video.live_isl_webcam.ProcessCameraCapture",
             return_value=capture,
@@ -184,18 +204,27 @@ class LiveISLWebcamTests(unittest.TestCase):
         *,
         sample_callback=None,
         feature_history_capacity=25,
+        frame_ids=None,
+        feature_sampling_fps=5.0,
     ):
         cv2 = self.make_cv2()
         cv2.waitKey.side_effect = [0] * (len(frame_timestamps) - 1) + [ord("q")]
+        if frame_ids is None:
+            frame_ids = list(range(len(frame_timestamps)))
+        else:
+            frame_ids = list(frame_ids)
+            if len(frame_ids) != len(frame_timestamps):
+                raise ValueError("frame_ids must match the number of timestamps")
         frames = [
-            np.full((8, 8, 3), frame_index, dtype=np.uint8)
-            for frame_index in range(len(frame_timestamps))
+            np.full((8, 8, 3), frame_id, dtype=np.uint8)
+            for frame_id in frame_ids
         ]
         camera = FakeCamera(frames=frames)
         holistic = FrameTrackingHolistic()
         extractor = FakeFeatureExtractor()
         monotonic = Mock(side_effect=[frame_timestamps[0], *frame_timestamps])
         session = LiveISLWebcamSession(
+            feature_sampling_fps=feature_sampling_fps,
             holistic_factory=Mock(return_value=holistic),
             feature_extractor_factory=Mock(return_value=extractor),
             sample_callback=sample_callback,
@@ -686,6 +715,326 @@ class LiveISLWebcamTests(unittest.TestCase):
         self.assertEqual(len(timestamps), len(set(timestamps)))
         self.assertGreaterEqual(len(timestamps), 2)
 
+    def test_frame_before_target_wins(self):
+        timestamps = [0.0, 0.17, 0.27]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1],
+        )
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [0.0, 0.17],
+        )
+
+    def test_frame_after_target_wins(self):
+        timestamps = [0.0, 0.15, 0.22]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 2],
+        )
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [0.0, 0.22],
+        )
+
+    def test_exact_tie_chooses_lower_frame_id(self):
+        timestamps = [0.05, 0.125, 0.375]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1],
+        )
+        self.assertEqual(extractor.calls[1][1], 0.125)
+
+    def test_retained_lookahead_is_used_for_the_next_target(self):
+        timestamps = [0.0, 0.19, 0.45]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1, 2],
+        )
+        self.assertEqual(extractor.calls[2][1], 0.45)
+
+    def test_selected_frames_are_never_reused(self):
+        timestamps = [0.0, 0.45, 0.46, 0.67]
+        source_ids = [3, 10, 14, 21]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+            frame_ids=source_ids,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+            frame_ids=source_ids,
+        )
+
+        selected_ids = [call[0].frame_id for call in extractor.calls]
+        self.assertEqual(result, 0)
+        self.assertEqual(selected_ids, [3, 10, 14, 21])
+        self.assertEqual(len(selected_ids), len(set(selected_ids)))
+
+    def test_frame_id_gaps_are_allowed_and_source_order_is_preserved(self):
+        timestamps = [0.0, 0.19, 0.45, 0.46]
+        source_ids = [2, 5, 11, 30]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+            frame_ids=source_ids,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+            frame_ids=source_ids,
+        )
+
+        selected_ids = [call[0].frame_id for call in extractor.calls]
+        self.assertEqual(result, 0)
+        self.assertEqual(selected_ids, [2, 5, 11])
+        self.assertTrue(
+            all(left < right for left, right in zip(selected_ids, selected_ids[1:]))
+        )
+
+    def test_live_selection_matches_offline_select_samples(self):
+        timestamps = [0.0, 0.125, 0.375, 0.55, 0.70, 0.90]
+        source_ids = [10, 11, 15, 20, 25, 40]
+        # Live input ends at the final timestamp; offline receives that duration.
+        duration = timestamps[-1]
+        sampling_fps = 4.0
+        offline_frames = [
+            {
+                "original_frame_index": frame_id,
+                "relative_timestamp": timestamp,
+            }
+            for frame_id, timestamp in zip(source_ids, timestamps)
+        ]
+        offline_selected, _ = select_samples(
+            offline_frames,
+            duration,
+            sampling_fps,
+        )
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+            frame_ids=source_ids,
+            feature_sampling_fps=sampling_fps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+            frame_ids=source_ids,
+        )
+
+        live_selected_ids = [call[0].frame_id for call in extractor.calls]
+        offline_selected_ids = [
+            frame["original_frame_index"] for frame in offline_selected
+        ]
+        self.assertEqual(result, 0)
+        self.assertEqual(live_selected_ids, offline_selected_ids)
+        self.assertEqual(live_selected_ids, [10, 11, 20, 25])
+        self.assertEqual(len(live_selected_ids), len(set(live_selected_ids)))
+        self.assertTrue(
+            all(
+                left < right
+                for left, right in zip(live_selected_ids, live_selected_ids[1:])
+            )
+        )
+
+    def test_actual_capture_timestamps_reach_the_extractor(self):
+        timestamps = [10.0, 10.17, 10.22]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [10.0, 10.22],
+        )
+
+    def test_targets_remain_anchored_when_selected_frames_are_delayed(self):
+        timestamps = [10.0, 10.31, 10.41]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [10.0, 10.31, 10.41],
+        )
+
+    def test_generation_reset_discards_buffered_candidate(self):
+        cv2 = self.make_cv2()
+        cv2.waitKey.side_effect = [0, 0, 0]
+        frames = [
+            np.full((8, 8, 3), index, dtype=np.uint8)
+            for index in range(3)
+        ]
+        extractor = FakeFeatureExtractor()
+        session_holder = {}
+
+        def reset_after_second_sample(_vector, sample_index, _timestamp):
+            if sample_index == 1:
+                session_holder["session"].reset_generation()
+
+        session = LiveISLWebcamSession(
+            holistic_factory=Mock(return_value=FrameTrackingHolistic()),
+            feature_extractor_factory=Mock(return_value=extractor),
+            sample_callback=reset_after_second_sample,
+            monotonic=Mock(return_value=0.0),
+            cv2_module=cv2,
+        )
+        session_holder["session"] = session
+
+        result, _capture = self.run_session(
+            session,
+            frames,
+            timestamps=[0.0, 0.19, 0.45],
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1],
+        )
+
+    def test_invalid_timestamps_fail_and_clean_up(self):
+        cases = (
+            ([0.0, float("nan")], "finite"),
+            ([0.0, float("inf")], "finite"),
+            ([0.0, float("-inf")], "finite"),
+            ([0.0, 0.0], "strictly increasing"),
+            ([0.2, 0.1], "strictly increasing"),
+        )
+
+        for timestamps, expected_error in cases:
+            with self.subTest(timestamps=timestamps):
+                session, _camera, holistic, _extractor = (
+                    self.make_timestamped_session(timestamps)
+                )
+                stderr = StringIO()
+                with redirect_stderr(stderr):
+                    result, capture = self.run_session(
+                        session,
+                        _camera.frames,
+                        timestamps=timestamps,
+                    )
+
+                self.assertEqual(result, 1)
+                self.assertTrue(capture.stopped)
+                self.assertTrue(holistic.closed)
+                self.assertIn(expected_error, stderr.getvalue())
+
+    def test_large_timestamp_gap_does_not_fabricate_frames(self):
+        timestamps = [0.0, 1.05]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[0].frame_id for call in extractor.calls],
+            [0, 1],
+        )
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [0.0, 1.05],
+        )
+
+    def test_intentional_shutdown_discards_unresolved_candidate(self):
+        timestamps = [0.0, 0.1]
+        session, _camera, _holistic, extractor = self.make_timestamped_session(
+            timestamps,
+        )
+
+        result, _capture = self.run_session(
+            session,
+            _camera.frames,
+            timestamps=timestamps,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [0.0],
+        )
+
+    def test_camera_read_failure_keeps_existing_error_and_cleanup_behavior(self):
+        session, _camera, holistic, _extractor = self.make_timestamped_session([0.0])
+        stderr = StringIO()
+
+        with redirect_stderr(stderr):
+            result, capture = self.run_session(session, error="read")
+
+        self.assertEqual(result, 1)
+        self.assertTrue(capture.stopped)
+        self.assertTrue(holistic.closed)
+        self.assertIn("Webcam capture failed: synthetic camera read failure", stderr.getvalue())
+
     def test_delayed_sample_sets_next_deadline_after_actual_acceptance(self):
         session, _camera, _holistic, extractor = self.make_timestamped_session(
             [10.0, 10.21, 10.35, 10.41, 10.61],
@@ -749,10 +1098,10 @@ class LiveISLWebcamTests(unittest.TestCase):
         )
         self.assertEqual(
             [call[1] for call in extractor.calls],
-            [10.0, 10.23, 10.45, 10.70],
+            [10.0, 10.23, 10.40, 10.63, 10.80],
         )
 
-    def test_long_cycle_emits_once_and_skips_missed_deadlines(self):
+    def test_long_cycle_uses_each_available_frame_once(self):
         callback = Mock()
         session, _camera, holistic, extractor = self.make_timestamped_session(
             [20.0, 21.05, 21.06, 21.19, 21.21, 21.25],
@@ -767,16 +1116,19 @@ class LiveISLWebcamTests(unittest.TestCase):
             )[0],
             0,
         )
-        self.assertEqual([call[1] for call in extractor.calls], [20.0, 21.05, 21.25])
-        self.assertEqual([call[2] for call in extractor.calls], [0, 1, 2])
+        self.assertEqual(
+            [call[1] for call in extractor.calls],
+            [20.0, 21.05, 21.06, 21.19, 21.21, 21.25],
+        )
+        self.assertEqual([call[2] for call in extractor.calls], list(range(6)))
         self.assertEqual(
             [call[0].frame_id for call in extractor.calls],
-            [0, 1, 5],
+            list(range(6)),
         )
-        self.assertEqual(len({call[0].frame_id for call in extractor.calls}), 3)
+        self.assertEqual(len({call[0].frame_id for call in extractor.calls}), 6)
         self.assertEqual(
             [call.args[2] for call in callback.call_args_list],
-            [20.0, 21.05, 21.25],
+            [20.0, 21.05, 21.06, 21.19, 21.21, 21.25],
         )
         self.assertEqual(len(holistic.processed), 6)
         self.assertEqual(

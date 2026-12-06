@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ from preprocessing.features.prepare_isl_cslrt_motion_features import (
     prepare,
     validate_modeling_input_ids,
 )
+from preprocessing.video.extract_isl_frames import frame_records, select_samples
 
 
 def make_frame(
@@ -117,6 +119,303 @@ def make_video(
         frame_rows.append(frame)
         features.append(feature)
     return np.stack(features), records, metadata, frame_rows
+
+
+def bounded_nearest_samples(
+    frames: list[dict[str, Any]],
+    duration: float | None,
+    sampling_fps: float,
+) -> tuple[list[dict[str, Any]], int]:
+    """Test-only bounded reference; does not validate the production live sampler."""
+    if not math.isfinite(sampling_fps) or sampling_fps <= 0:
+        raise ValueError("sampling_fps must be finite and positive")
+    if duration is None or duration <= 0:
+        return [], 0
+
+    interval = 1.0 / sampling_fps
+    cutoff = duration - 1e-9
+
+    def unresolved_count(start_target_index: int) -> int:
+        count = 0
+        while (start_target_index + count) * interval < cutoff:
+            count += 1
+        return count
+
+    def eligible_frames():
+        previous_index: int | None = None
+        previous_timestamp: float | None = None
+        for frame in frames:
+            timestamp = frame["relative_timestamp"]
+            if (
+                timestamp is None
+                or timestamp < -1e-6
+                or timestamp > duration + 1e-6
+            ):
+                continue
+            source_index = frame["original_frame_index"]
+            if previous_index is not None and source_index <= previous_index:
+                raise ValueError("source indices must be strictly increasing")
+            if previous_timestamp is not None and timestamp < previous_timestamp:
+                raise ValueError("source timestamps must be nondecreasing")
+            previous_index = source_index
+            previous_timestamp = timestamp
+            yield frame
+
+    candidates = iter(eligible_frames())
+    lookahead = next(candidates, None)
+    selected: list[dict[str, Any]] = []
+    last_index = -1
+    target_index = 0
+
+    while target_index * interval < cutoff:
+        target = target_index * interval
+        previous = None
+        while lookahead is not None and lookahead["original_frame_index"] <= last_index:
+            lookahead = next(candidates, None)
+        while (
+            lookahead is not None
+            and lookahead["relative_timestamp"] < target
+        ):
+            previous = lookahead
+            lookahead = next(candidates, None)
+
+        options = [frame for frame in (previous, lookahead) if frame is not None]
+        if not options:
+            return selected, unresolved_count(target_index)
+        chosen = min(
+            options,
+            key=lambda frame: (
+                abs(frame["relative_timestamp"] - target),
+                frame["original_frame_index"],
+            ),
+        )
+        selected.append({
+            **chosen,
+            "sample_index": len(selected),
+            "target_timestamp": target,
+        })
+        last_index = chosen["original_frame_index"]
+        if chosen is lookahead:
+            lookahead = next(candidates, None)
+        target_index += 1
+
+    return selected, 0
+
+
+class OfflineNearestFrameSelectionTests(unittest.TestCase):
+    @staticmethod
+    def frames(timestamps: list[float | None]) -> list[dict[str, Any]]:
+        return [
+            {
+                "original_frame_index": index,
+                "relative_timestamp": timestamp,
+            }
+            for index, timestamp in enumerate(timestamps)
+        ]
+
+    def assert_matches_offline_selection(
+        self,
+        frames: list[dict[str, Any]],
+        duration: float,
+        sampling_fps: float,
+    ) -> tuple[list[dict[str, Any]], int]:
+        offline, _ = select_samples(frames, duration, sampling_fps)
+        bounded, unresolved = bounded_nearest_samples(
+            frames, duration, sampling_fps
+        )
+        selected_fields = (
+            "original_frame_index",
+            "sample_index",
+            "target_timestamp",
+            "relative_timestamp",
+        )
+        self.assertEqual(
+            [tuple(frame[field] for field in selected_fields) for frame in bounded],
+            [tuple(frame[field] for field in selected_fields) for frame in offline],
+        )
+        indices = [frame["original_frame_index"] for frame in bounded]
+        self.assertEqual(len(indices), len(set(indices)))
+        self.assertTrue(all(left < right for left, right in zip(indices, indices[1:])))
+        return bounded, unresolved
+
+    def test_selects_nearest_frame_before_or_after_target(self) -> None:
+        before, _ = select_samples(
+            self.frames([0.0, 0.17, 0.27, 0.4]), 0.6, 5.0
+        )
+        after, _ = select_samples(
+            self.frames([0.0, 0.15, 0.22, 0.4]), 0.6, 5.0
+        )
+
+        self.assertEqual(before[1]["original_frame_index"], 1)
+        self.assertEqual(before[1]["target_timestamp"], 0.2)
+        self.assertEqual(after[1]["original_frame_index"], 2)
+        self.assertEqual(after[1]["target_timestamp"], 0.2)
+
+    def test_equal_distance_tie_chooses_earlier_original_frame_index(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.75, 1.25, 2.0]), 2.0, 1.0
+        )
+
+        self.assertEqual(selected[1]["original_frame_index"], 1)
+
+    def test_selected_source_indices_are_unique_and_increasing(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.17, 0.24, 0.39, 0.45, 0.6, 0.81]),
+            1.0,
+            5.0,
+        )
+        indices = [frame["original_frame_index"] for frame in selected]
+
+        self.assertEqual(indices, sorted(set(indices)))
+
+    def test_far_candidate_is_selected_without_a_distance_cutoff(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.95]), 1.0, 5.0
+        )
+
+        self.assertEqual(
+            [frame["original_frame_index"] for frame in selected],
+            [0, 1],
+        )
+        self.assertEqual(selected[1]["target_timestamp"], 0.2)
+        self.assertEqual(selected[1]["relative_timestamp"], 0.95)
+
+    def test_empty_or_exhausted_candidates_stop_selection(self) -> None:
+        self.assertEqual(select_samples([], 1.0, 5.0), ([], 0))
+        selected, _ = select_samples(self.frames([0.0]), 1.0, 5.0)
+        self.assertEqual([frame["original_frame_index"] for frame in selected], [0])
+
+    def test_duplicate_timestamps_can_select_distinct_frames(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.2, 0.2]), 0.6, 5.0
+        )
+
+        self.assertEqual(
+            [frame["original_frame_index"] for frame in selected],
+            [0, 1, 2],
+        )
+        self.assertEqual(
+            [frame["relative_timestamp"] for frame in selected],
+            [0.0, 0.2, 0.2],
+        )
+
+    def test_nonmonotonic_selected_timestamps_are_rejected_downstream(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.3, 0.0, 0.9]), 1.0, 5.0
+        )
+        selected_times = [frame["relative_timestamp"] for frame in selected]
+        self.assertEqual(selected_times, [0.0, 0.3, 0.0, 0.9])
+
+        base, records, metadata, frame_manifest = make_video(
+            times=selected_times,
+            offsets=[0.0, 0.1, 0.2, 0.3],
+        )
+        with self.assertRaisesRegex(MotionFeatureError, "strictly increasing"):
+            build_video_motion_features(base, records, metadata, frame_manifest)
+
+    def test_bounded_selector_rejects_nonmonotonic_source_timestamps(self) -> None:
+        with self.assertRaisesRegex(ValueError, "nondecreasing"):
+            bounded_nearest_samples(
+                self.frames([0.0, 0.3, 0.0, 0.9]), 1.0, 5.0
+            )
+
+    def test_missing_timestamps_use_fps_fallback_when_available(self) -> None:
+        records, _ = frame_records(
+            {
+                "streams": [{"avg_frame_rate": "5/1"}],
+                "format": {"duration": "0.6"},
+                "frames": [{}, {}, {}],
+            },
+            None,
+        )
+
+        self.assertEqual(
+            [frame["relative_timestamp"] for frame in records],
+            [0.0, 0.2, 0.4],
+        )
+        self.assertTrue(all(
+            frame["timestamp_source"] == "estimated from frame index and source FPS"
+            for frame in records
+        ))
+
+    def test_missing_timestamps_without_fps_are_excluded(self) -> None:
+        records, _ = frame_records(
+            {
+                "streams": [{}],
+                "format": {},
+                "frames": [{}, {}, {}],
+            },
+            0.6,
+        )
+
+        self.assertEqual(
+            [frame["relative_timestamp"] for frame in records],
+            [None, None, None],
+        )
+        self.assertEqual(select_samples(records, 0.6, 5.0), ([], 0))
+
+    def test_target_at_duration_boundary_is_excluded(self) -> None:
+        selected, _ = select_samples(
+            self.frames([0.0, 0.2, 0.4]), 0.4, 5.0
+        )
+
+        self.assertEqual(
+            [frame["target_timestamp"] for frame in selected],
+            [0.0, 0.2],
+        )
+
+    def test_bounded_lookahead_matches_offline_for_monotonic_timestamps(self) -> None:
+        cases = (
+            (
+                "irregular cadence",
+                [0.0, 0.17, 0.24, 0.39, 0.45, 0.6, 0.81, 1.0],
+                1.0,
+                5.0,
+                0,
+            ),
+            ("exact tie", [0.0, 0.75, 1.25, 2.0], 2.0, 1.0, 0),
+            ("large timestamp gap", [0.0, 5.0], 6.0, 5.0, 28),
+            ("consumed previous candidate", [0.0, 0.25, 0.75], 1.0, 5.0, 2),
+        )
+
+        for name, timestamps, duration, sampling_fps, expected_unresolved in cases:
+            with self.subTest(name=name):
+                frames = self.frames(timestamps)
+                bounded, unresolved = self.assert_matches_offline_selection(
+                    frames, duration, sampling_fps
+                )
+                self.assertEqual(unresolved, expected_unresolved)
+                if name == "exact tie":
+                    self.assertEqual(
+                        bounded[1]["original_frame_index"], 1
+                    )
+                if name == "large timestamp gap":
+                    self.assertEqual(
+                        [frame["original_frame_index"] for frame in bounded],
+                        [0, 1],
+                    )
+
+    def test_end_of_stream_reports_unresolved_targets_in_reference(self) -> None:
+        frames = self.frames([0.0])
+        bounded, unresolved = self.assert_matches_offline_selection(
+            frames, 1.0, 5.0
+        )
+
+        self.assertEqual(len(bounded), 1)
+        self.assertEqual(unresolved, 4)
+
+    def test_current_offline_skipped_target_count_does_not_count_unresolved_targets(self) -> None:
+        selected, reported_skips = select_samples(
+            self.frames([0.0]), 1.0, 5.0
+        )
+
+        self.assertEqual(len(selected), 1)
+        # Current select_samples returns zero here; this test documents, not fixes, it.
+        self.assertEqual(reported_skips, 0)
+        self.assertEqual(
+            bounded_nearest_samples(self.frames([0.0]), 1.0, 5.0)[1],
+            4,
+        )
 
 
 def live_results_from_record(record: dict[str, Any]) -> SimpleNamespace:

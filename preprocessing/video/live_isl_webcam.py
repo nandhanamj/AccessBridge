@@ -243,6 +243,7 @@ class LiveISLWebcamSession:
     def run(self) -> int:
         """Run the webcam session until q/Esc, camera failure, or exception."""
         cleanup_failed = False
+        pending_candidates: list[tuple[CapturedFrame, Any]] = []
         try:
             if not callable(self.holistic_factory):
                 raise RuntimeError(
@@ -260,11 +261,75 @@ class LiveISLWebcamSession:
 
             sampling_interval = 1.0 / self.feature_sampling_fps
             last_sample_timestamp: float | None = None
-            next_sample_deadline: float | None = None
             sample_index = 0
             last_camera_timestamp: float | None = None
+            last_delivered_timestamp: float | None = None
+            last_delivered_frame_id: int | None = None
+            last_selected_frame_id = -1
+            sampling_generation = self._generation
+            target_anchor: float | None = None
+            target_index = 0
             smoothed_camera_fps = 0.0
             smoothed_feature_fps = 0.0
+
+            def emit_candidate(candidate: tuple[CapturedFrame, Any]) -> None:
+                nonlocal last_sample_timestamp, sample_index, smoothed_feature_fps
+
+                selected_frame, selected_results = candidate
+                selected_timestamp = selected_frame.timestamp
+                assert self.feature_extractor is not None
+                extractor_lock = getattr(
+                    self.feature_extractor,
+                    "state_lock",
+                    None,
+                )
+                guard = (
+                    extractor_lock
+                    if extractor_lock is not None
+                    else nullcontext()
+                )
+                with guard:
+                    feature_vector = self.feature_extractor.extract_frame(
+                        selected_results,
+                        selected_timestamp,
+                        sample_index,
+                        mirrored_input=False,
+                    )
+                    if (
+                        not isinstance(feature_vector, np.ndarray)
+                        or feature_vector.shape != (356,)
+                        or feature_vector.dtype != np.float32
+                    ):
+                        raise RuntimeError(
+                            "Live feature extractor returned an invalid feature vector"
+                        )
+
+                    self.latest_feature_vector = feature_vector
+                    self.feature_vectors.append(feature_vector.copy())
+                    if len(self.feature_vectors) > self.feature_history_capacity:
+                        del self.feature_vectors[0]
+                    self._feature_sample_count += 1
+                    if self.sample_callback is not None:
+                        self.sample_callback(
+                            feature_vector.copy(),
+                            sample_index,
+                            selected_timestamp,
+                        )
+
+                    if last_sample_timestamp is not None:
+                        feature_elapsed = selected_timestamp - last_sample_timestamp
+                        if feature_elapsed > 0:
+                            feature_fps = 1.0 / feature_elapsed
+                            smoothed_feature_fps = (
+                                feature_fps
+                                if smoothed_feature_fps == 0
+                                else 0.9 * smoothed_feature_fps + 0.1 * feature_fps
+                            )
+
+                    last_sample_timestamp = selected_timestamp
+                    sample_index += 1
+                if self.feature_callback is not None:
+                    self.feature_callback(feature_vector)
 
             while not self._stop_requested.is_set():
                 capture = self._capture
@@ -282,15 +347,47 @@ class LiveISLWebcamSession:
                         break
                     continue
                 with self._processing_lock:
-                    if (
-                        captured.generation != self._generation
-                        or captured.timestamp < self._generation_started_at
-                    ):
+                    if captured.generation != self._generation:
                         continue
+                    if captured.generation != sampling_generation:
+                        pending_candidates.clear()
+                        target_anchor = None
+                        target_index = 0
+                        sampling_generation = captured.generation
+                    current_timestamp = captured.timestamp
+                    if (
+                        isinstance(current_timestamp, bool)
+                        or not isinstance(current_timestamp, (int, float))
+                        or not math.isfinite(current_timestamp)
+                    ):
+                        raise ValueError(
+                            "Captured frame timestamp must be finite"
+                        )
+                    if current_timestamp < self._generation_started_at:
+                        continue
+                    if (
+                        isinstance(captured.frame_id, bool)
+                        or not isinstance(captured.frame_id, int)
+                        or captured.frame_id < 0
+                    ):
+                        raise ValueError("Captured frame ID must be a non-negative integer")
+                    if (
+                        last_delivered_frame_id is not None
+                        and captured.frame_id <= last_delivered_frame_id
+                    ):
+                        raise ValueError("Captured frame IDs must be strictly increasing")
+                    if (
+                        last_delivered_timestamp is not None
+                        and current_timestamp <= last_delivered_timestamp
+                    ):
+                        raise ValueError(
+                            "Captured frame timestamps must be strictly increasing"
+                        )
+                    last_delivered_frame_id = captured.frame_id
+                    last_delivered_timestamp = current_timestamp
                     if self.frame_callback is not None:
                         self.frame_callback(captured)
                     frame_bgr = captured.frame
-                    current_timestamp = captured.timestamp
 
                     frame_rgb = self.cv2.cvtColor(frame_bgr, self.cv2.COLOR_BGR2RGB)
                     frame_rgb.flags.writeable = False
@@ -314,70 +411,53 @@ class LiveISLWebcamSession:
                             )
                     last_camera_timestamp = current_timestamp
 
-                    should_sample = (
-                        next_sample_deadline is None
-                        or current_timestamp >= next_sample_deadline
-                    )
-                    if should_sample:
-                        assert self.feature_extractor is not None
-                        extractor_lock = getattr(
-                            self.feature_extractor,
-                            "state_lock",
-                            None,
+                    if target_anchor is None:
+                        target_anchor = current_timestamp
+                    # The prior resolution leaves at most one candidate buffered.
+                    pending_candidates.append((captured, results))
+
+                    while pending_candidates and not self._stop_requested.is_set():
+                        target_timestamp = (
+                            target_anchor + target_index * sampling_interval
                         )
-                        guard = (
-                            extractor_lock
-                            if extractor_lock is not None
-                            else nullcontext()
+                        before = [
+                            candidate
+                            for candidate in pending_candidates
+                            if candidate[0].frame_id > last_selected_frame_id
+                            and candidate[0].timestamp < target_timestamp
+                        ]
+                        after = [
+                            candidate
+                            for candidate in pending_candidates
+                            if candidate[0].frame_id > last_selected_frame_id
+                            and candidate[0].timestamp >= target_timestamp
+                        ]
+                        if not after:
+                            pending_candidates = before[-1:]
+                            break
+
+                        choices = ([before[-1]] if before else []) + [after[0]]
+                        selected_candidate = min(
+                            choices,
+                            key=lambda candidate: (
+                                abs(candidate[0].timestamp - target_timestamp),
+                                candidate[0].frame_id,
+                            ),
                         )
-                        with guard:
-                            feature_vector = self.feature_extractor.extract_frame(
-                                results,
-                                current_timestamp,
-                                sample_index,
-                                mirrored_input=False,
-                            )
-                            if (
-                                not isinstance(feature_vector, np.ndarray)
-                                or feature_vector.shape != (356,)
-                                or feature_vector.dtype != np.float32
-                            ):
-                                raise RuntimeError(
-                                    "Live feature extractor returned an invalid feature vector"
-                                )
-
-                            self.latest_feature_vector = feature_vector
-                            self.feature_vectors.append(feature_vector.copy())
-                            if len(self.feature_vectors) > self.feature_history_capacity:
-                                del self.feature_vectors[0]
-                            self._feature_sample_count += 1
-                            if self.sample_callback is not None:
-                                self.sample_callback(
-                                    feature_vector.copy(),
-                                    sample_index,
-                                    current_timestamp,
-                                )
-
-                            if last_sample_timestamp is not None:
-                                feature_elapsed = current_timestamp - last_sample_timestamp
-                                if feature_elapsed > 0:
-                                    feature_fps = 1.0 / feature_elapsed
-                                    smoothed_feature_fps = (
-                                        feature_fps
-                                        if smoothed_feature_fps == 0
-                                        else 0.9 * smoothed_feature_fps + 0.1 * feature_fps
-                                    )
-
-                            last_sample_timestamp = current_timestamp
-                            sample_index += 1
-                            if next_sample_deadline is None:
-                                next_sample_deadline = current_timestamp + sampling_interval
-                            else:
-                                next_sample_deadline = (
-                                    current_timestamp + sampling_interval
-                                )
-                        if self.feature_callback is not None:
-                            self.feature_callback(feature_vector)
+                        last_selected_frame_id = selected_candidate[0].frame_id
+                        pending_candidates = [
+                            candidate
+                            for candidate in pending_candidates
+                            if candidate[0].frame_id > last_selected_frame_id
+                        ]
+                        target_index += 1
+                        emit_candidate(selected_candidate)
+                        if self._generation != sampling_generation:
+                            pending_candidates.clear()
+                            target_anchor = None
+                            target_index = 0
+                            sampling_generation = self._generation
+                            break
 
                     if self.preview:
                         self._draw_hand_landmarks(frame_bgr, anatomical_hands)
@@ -400,6 +480,7 @@ class LiveISLWebcamSession:
             )
             return 1
         finally:
+            pending_candidates.clear()
             capture = self._capture
             if capture is not None:
                 try:
