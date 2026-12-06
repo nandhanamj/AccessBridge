@@ -10,16 +10,20 @@ from typing import Any
 import numpy as np
 
 from preprocessing.features.prepare_isl_cslrt_features import frame_vector
+from preprocessing.features.prepare_isl_cslrt_motion_features import (
+    EXPECTED_INTERVAL_SECONDS,
+    INTERVAL_TOLERANCE_SECONDS,
+    MOTION_DIMENSION,
+    POSE_VISIBILITY_THRESHOLD,
+    build_motion_channels,
+    motion_interval_is_valid,
+)
 from preprocessing.video.handedness import normalize_holistic_hands
 
 
 BASELINE_FEATURE_DIMENSION = 185
-COORDINATE_DIMENSION = 168
-MOTION_FEATURE_DIMENSION = 356
+MOTION_FEATURE_DIMENSION = MOTION_DIMENSION
 POSE_INDICES = tuple(range(11, 25))
-POSE_VISIBILITY_THRESHOLD = 0.5
-EXPECTED_INTERVAL_SECONDS = 0.2
-INTERVAL_TOLERANCE_SECONDS = 0.02
 
 
 def _finite_float(value: Any, default: float = 0.0) -> float:
@@ -168,7 +172,7 @@ class LiveISLFeatureExtractor:
         pose_visibility_threshold: float = POSE_VISIBILITY_THRESHOLD,
         expected_interval_seconds: float = EXPECTED_INTERVAL_SECONDS,
         interval_tolerance_seconds: float = INTERVAL_TOLERANCE_SECONDS,
-        scale_displacement: bool = True,
+        scale_displacement: bool = False,
     ) -> None:
         if not isinstance(mirrored_input, bool):
             raise TypeError("mirrored_input must be a bool")
@@ -194,9 +198,7 @@ class LiveISLFeatureExtractor:
             self._previous_baseline: np.ndarray | None = None
             self._previous_timestamp: float | None = None
             self._previous_sample_index: int | None = None
-            self._previous_pose_visible: np.ndarray | None = None
-            self._previous_left_points: list[dict[str, float | int]] | None = None
-            self._previous_right_points: list[dict[str, float | int]] | None = None
+            self._previous_pose_visibility: list[float] | None = None
 
     def extract_frame(
         self,
@@ -234,7 +236,17 @@ class LiveISLFeatureExtractor:
         except (TypeError, ValueError) as exc:
             raise ValueError("timestamp must be numeric") from exc
         if not math.isfinite(timestamp_value):
-            timestamp_value = float("nan")
+            raise ValueError("timestamp must be finite")
+        if (
+            self._previous_timestamp is not None
+            and timestamp_value <= self._previous_timestamp
+        ):
+            raise ValueError("timestamps must be strictly increasing")
+        if (
+            self._previous_sample_index is not None
+            and sample_index <= self._previous_sample_index
+        ):
+            raise ValueError("sample_index must be strictly increasing")
 
         use_mirrored = self.mirrored_input if mirrored_input is None else mirrored_input
         if not isinstance(use_mirrored, bool):
@@ -263,76 +275,30 @@ class LiveISLFeatureExtractor:
             "right_hand_detected": right_points is not None,
         }
         baseline = np.asarray(frame_vector(row), dtype=np.float32)
-
-        displacement = np.zeros(COORDINATE_DIMENSION, dtype=np.float32)
-        validity = np.zeros(3, dtype=np.float32)
+        pose_visibility = [float(point["visibility"]) for point in pose]
 
         interval_valid = (
             self._previous_baseline is not None
-            and self._previous_sample_index is not None
-            and sample_index == self._previous_sample_index + 1
-            and self._previous_timestamp is not None
-            and math.isfinite(self._previous_timestamp)
-            and math.isfinite(timestamp_value)
-            and timestamp_value > self._previous_timestamp
-            and abs(
-                timestamp_value - self._previous_timestamp
-                - self.expected_interval_seconds
+            and motion_interval_is_valid(
+                self._previous_sample_index,
+                sample_index,
+                self._previous_timestamp,
+                timestamp_value,
+                expected_interval_seconds=self.expected_interval_seconds,
+                interval_tolerance_seconds=self.interval_tolerance_seconds,
             )
-            <= self.interval_tolerance_seconds + 1e-12
         )
-
-        if interval_valid:
-            assert self._previous_baseline is not None
-            assert self._previous_pose_visible is not None
+        displacement, validity = build_motion_channels(
+            self._previous_baseline,
+            baseline,
+            interval_valid=interval_valid,
+            previous_pose_visibility=self._previous_pose_visibility,
+            current_pose_visibility=pose_visibility,
+            visibility_threshold=self.pose_visibility_threshold,
+        )
+        if interval_valid and self.scale_displacement:
             actual_interval = timestamp_value - self._previous_timestamp
-            scale = (
-                self.expected_interval_seconds / actual_interval
-                if self.scale_displacement
-                else 1.0
-            )
-
-            pose_valid_count = 0
-            if pose_detected:
-                current_visibility = np.asarray(
-                    [float(point["visibility"]) for point in pose], dtype=np.float64
-                )
-                for point_index in range(14):
-                    if (
-                        bool(self._previous_pose_visible[point_index])
-                        and current_visibility[point_index] >= self.pose_visibility_threshold
-                    ):
-                        start = point_index * 3
-                        current_xyz = baseline[start:start + 3].astype(np.float64)
-                        previous_xyz = self._previous_baseline[start:start + 3].astype(np.float64)
-                        if np.isfinite(current_xyz).all() and np.isfinite(previous_xyz).all():
-                            displacement[start:start + 3] = (current_xyz - previous_xyz).astype(np.float32)
-                            pose_valid_count += 1
-            validity[0] = float(pose_valid_count > 0)
-
-            for side, base_start, motion_start, validity_column in (
-                ("left", 42, 42, 1),
-                ("right", 105, 105, 2),
-            ):
-                current_points = left_points if side == "left" else right_points
-                previous_points = (
-                    self._previous_left_points
-                    if side == "left"
-                    else self._previous_right_points
-                )
-                if current_points is not None and previous_points is not None:
-                    current_coordinates = baseline[base_start:base_start + 63]
-                    previous_coordinates = self._previous_baseline[
-                        base_start:base_start + 63
-                    ]
-                    if np.isfinite(current_coordinates).all() and np.isfinite(previous_coordinates).all():
-                        displacement[motion_start:motion_start + 63] = (
-                            current_coordinates - previous_coordinates
-                        ).astype(np.float32)
-                        validity[validity_column] = 1.0
-
-            if self.scale_displacement:
-                displacement *= np.float32(scale)
+            displacement *= np.float32(self.expected_interval_seconds / actual_interval)
 
         output = np.concatenate((baseline, displacement.astype(np.float32), validity.astype(np.float32)))
         if output.shape != (MOTION_FEATURE_DIMENSION,) or output.dtype != np.float32:
@@ -340,20 +306,10 @@ class LiveISLFeatureExtractor:
         if not np.isfinite(output).all():
             output = np.nan_to_num(output, copy=False, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
-        pose_visibility = np.asarray(
-            [
-                float(point["visibility"]) >= self.pose_visibility_threshold
-                for point in pose
-            ],
-            dtype=np.bool_,
-        ) if pose_detected else np.zeros(14, dtype=np.bool_)
-
         self._previous_baseline = baseline.copy()
         self._previous_timestamp = timestamp_value
         self._previous_sample_index = sample_index
-        self._previous_pose_visible = pose_visibility
-        self._previous_left_points = left_points
-        self._previous_right_points = right_points
+        self._previous_pose_visibility = pose_visibility
         return output
 
     process_frame = extract_frame

@@ -7,10 +7,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 
+from preprocessing.features.live_isl_feature_extractor import LiveISLFeatureExtractor
 from preprocessing.features.prepare_isl_cslrt_features import frame_vector
 from preprocessing.features.prepare_isl_cslrt_motion_features import (
     MOTION_DIMENSION,
@@ -115,6 +117,23 @@ def make_video(
         frame_rows.append(frame)
         features.append(feature)
     return np.stack(features), records, metadata, frame_rows
+
+
+def live_results_from_record(record: dict[str, Any]) -> SimpleNamespace:
+    def container(points):
+        if points is None:
+            return None
+        return SimpleNamespace(landmark=[SimpleNamespace(**point) for point in points])
+
+    return SimpleNamespace(
+        pose_landmarks=(
+            container(record["upper_body_pose_landmarks"])
+            if record["upper_body_pose_detected"]
+            else None
+        ),
+        left_hand_landmarks=container(record["left_hand_landmarks"]),
+        right_hand_landmarks=container(record["right_hand_landmarks"]),
+    )
 
 
 def file_hash(path: Path) -> str:
@@ -223,6 +242,118 @@ class MotionFeatureBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(float(result[1, 227]), 0.1, places=6)
         self.assertAlmostEqual(float(result[1, 290]), 0.1, places=6)
         np.testing.assert_array_equal(result[1, 353:356], np.ones(3, dtype=np.float32))
+
+    def test_live_and_offline_features_match_for_identical_sampled_landmarks(self) -> None:
+        base, records, metadata, frame_rows = make_video(
+            times=[0.0, 0.2, 0.4, 0.6],
+            offsets=[0.0, 0.1, 0.2, 0.3],
+            left_presence=[True, False, True, True],
+            right_presence=[True, True, False, True],
+            visibility_by_frame=[
+                [0.9] * 14,
+                [0.9] * 14,
+                [0.49] + [0.9] * 13,
+                [0.9] * 14,
+            ],
+        )
+        records[1]["upper_body_pose_detected"] = False
+        records[1]["upper_body_pose_landmarks"] = [
+            {
+                "index": index,
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0,
+                "visibility": 0.0,
+                "presence": None,
+            }
+            for index in range(11, 25)
+        ]
+        base[1] = frame_vector(records[1])
+
+        offline, _ = build_video_motion_features(base, records, metadata, frame_rows)
+        extractor = LiveISLFeatureExtractor()
+        live_rows = []
+        for record, timestamp in zip(records, (0.0, 0.2, 0.4, 0.6)):
+            live_rows.append(
+                extractor.extract_frame(
+                    live_results_from_record(record),
+                    timestamp,
+                    record["frame_sample_index"],
+                )
+            )
+
+        live = np.stack(live_rows)
+        self.assertEqual(live.shape, (4, MOTION_DIMENSION))
+        self.assertEqual(live.dtype, np.float32)
+        np.testing.assert_array_equal(live, offline)
+        np.testing.assert_array_equal(live[1, 353:356], [0.0, 0.0, 1.0])
+        np.testing.assert_array_equal(live[2, 353:356], [0.0, 0.0, 0.0])
+        np.testing.assert_array_equal(live[3, 353:356], [1.0, 1.0, 0.0])
+
+    def test_pose_visibility_uses_raw_values_at_the_threshold(self) -> None:
+        visibility = [0.49999999, 0.5] + [0.9] * 12
+        base, records, metadata, frame_rows = make_video(
+            times=[0.0, 0.2],
+            offsets=[0.0, 0.1],
+            visibility_by_frame=[[0.9] * 14, visibility],
+        )
+        self.assertEqual(float(base[1, 168]), 0.5)
+
+        offline, _ = build_video_motion_features(base, records, metadata, frame_rows)
+        extractor = LiveISLFeatureExtractor()
+        live = np.stack(
+            [
+                extractor.extract_frame(
+                    live_results_from_record(record),
+                    record["video_relative_timestamp_seconds"],
+                    record["frame_sample_index"],
+                )
+                for record in records
+            ]
+        )
+
+        np.testing.assert_array_equal(live, offline)
+        np.testing.assert_array_equal(live[1, 185:188], np.zeros(3, dtype=np.float32))
+        np.testing.assert_allclose(live[1, 188:191], [0.1, 0.1, 0.1], rtol=1e-6, atol=1e-7)
+        self.assertEqual(live[1, 353], 1.0)
+
+    def test_live_and_offline_apply_the_same_interval_tolerance(self) -> None:
+        expected_interval = 0.2
+        tolerance = 1e-6
+        lower_boundary = expected_interval - tolerance
+        upper_boundary = expected_interval + tolerance
+        # The canonical float comparison rejects the decimal endpoints when their
+        # computed difference is slightly greater than the configured tolerance.
+        cases = (
+            (lower_boundary, False),
+            (np.nextafter(lower_boundary, np.inf), True),
+            (np.nextafter(lower_boundary, -np.inf), False),
+            (upper_boundary, False),
+            (np.nextafter(upper_boundary, -np.inf), True),
+            (np.nextafter(upper_boundary, np.inf), False),
+        )
+        for timestamp, expected_valid in cases:
+            with self.subTest(timestamp=float(timestamp)):
+                base, records, metadata, frame_rows = make_video(
+                    times=[0.0, timestamp],
+                    offsets=[0.0, 0.1],
+                )
+                offline, _ = build_video_motion_features(
+                    base, records, metadata, frame_rows
+                )
+                extractor = LiveISLFeatureExtractor()
+                live = np.stack(
+                    [
+                        extractor.extract_frame(
+                            live_results_from_record(record),
+                            record["video_relative_timestamp_seconds"],
+                            record["frame_sample_index"],
+                        )
+                        for record in records
+                    ]
+                )
+                np.testing.assert_array_equal(live, offline)
+                self.assertEqual(bool(live[1, 353]), expected_valid)
 
     def test_first_frame_has_zero_displacement_and_invalid_flags(self) -> None:
         result, _ = self.build()

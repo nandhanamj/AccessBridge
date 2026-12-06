@@ -121,24 +121,19 @@ class LiveISLFeatureExtractorTests(unittest.TestCase):
         np.testing.assert_allclose(vector[290:293], [0.3, 0.3, 0.3], rtol=1e-6, atol=1e-7)
         np.testing.assert_array_equal(vector[353:], [1.0, 1.0, 1.0])
 
-    def test_exact_lower_boundary_is_scaled(self) -> None:
-        extractor = LiveISLFeatureExtractor()
-        extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
-        vector = extractor.extract_frame(
-            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 0.18, 1
-        )
-        np.testing.assert_allclose(vector[185:188], [0.1 * 0.2 / 0.18] * 3, rtol=1e-6, atol=1e-7)
+    def test_intervals_just_inside_offline_tolerance_are_not_scaled(self) -> None:
+        for timestamp in (0.2 - 0.5e-6, 0.2 + 0.5e-6):
+            with self.subTest(timestamp=timestamp):
+                extractor = LiveISLFeatureExtractor()
+                extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
+                vector = extractor.extract_frame(
+                    holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), timestamp, 1
+                )
+                np.testing.assert_allclose(vector[185:188], [0.1] * 3, rtol=1e-6, atol=1e-7)
+                np.testing.assert_array_equal(vector[353:], [1.0, 1.0, 1.0])
 
-    def test_exact_upper_boundary_is_scaled(self) -> None:
-        extractor = LiveISLFeatureExtractor()
-        extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
-        vector = extractor.extract_frame(
-            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 0.22, 1
-        )
-        np.testing.assert_allclose(vector[185:188], [0.1 * 0.2 / 0.22] * 3, rtol=1e-6, atol=1e-7)
-
-    def test_just_outside_boundaries_are_rejected(self) -> None:
-        for timestamp in (0.179999, 0.220001):
+    def test_intervals_just_outside_offline_tolerance_are_zeroed(self) -> None:
+        for timestamp in (0.2 - 2e-6, 0.2 + 2e-6):
             with self.subTest(timestamp=timestamp):
                 extractor = LiveISLFeatureExtractor()
                 extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
@@ -148,29 +143,47 @@ class LiveISLFeatureExtractorTests(unittest.TestCase):
                 np.testing.assert_array_equal(vector[185:], np.zeros(171))
 
     def test_scaling_can_be_disabled(self) -> None:
-        extractor = LiveISLFeatureExtractor(scale_displacement=False)
+        extractor = LiveISLFeatureExtractor(
+            interval_tolerance_seconds=0.02,
+            scale_displacement=False,
+        )
         extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
         vector = extractor.extract_frame(
-            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 0.18, 1
+            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 0.181, 1
         )
         np.testing.assert_allclose(vector[185:188], [0.1, 0.1, 0.1], rtol=1e-6, atol=1e-7)
 
-    def test_invalid_finite_timestamp_conditions_do_not_displace(self) -> None:
+    def test_explicit_scaling_remains_available_as_an_opt_in(self) -> None:
+        extractor = LiveISLFeatureExtractor(
+            interval_tolerance_seconds=0.02,
+            scale_displacement=True,
+        )
+        extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 0.0, 0)
+        vector = extractor.extract_frame(
+            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 0.181, 1
+        )
+        np.testing.assert_allclose(
+            vector[185:188], [0.1 * 0.2 / 0.181] * 3, rtol=1e-6, atol=1e-7
+        )
+
+    def test_non_finite_or_non_increasing_timestamps_are_rejected(self) -> None:
         for timestamp in (float("nan"), float("inf"), -float("inf"), -1.0):
             with self.subTest(timestamp=timestamp):
                 extractor = LiveISLFeatureExtractor()
                 extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 1.0, 0)
-                vector = extractor.extract_frame(
-                    holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), timestamp, 1
-                )
-                np.testing.assert_array_equal(vector[185:], np.zeros(171))
+                with self.assertRaisesRegex(ValueError, "timestamp"):
+                    extractor.extract_frame(
+                        holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)),
+                        timestamp,
+                        1,
+                    )
 
         extractor = LiveISLFeatureExtractor()
         extractor.extract_frame(holistic(pose_value=pose(), left=hand(), right=hand()), 1.0, 0)
-        vector = extractor.extract_frame(
-            holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 1.0, 1
-        )
-        np.testing.assert_array_equal(vector[185:], np.zeros(171))
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            extractor.extract_frame(
+                holistic(pose_value=pose(0.1), left=hand(0.1), right=hand(0.1)), 1.0, 1
+            )
 
     def test_invalid_sample_indices_do_not_displace(self) -> None:
         extractor = LiveISLFeatureExtractor()

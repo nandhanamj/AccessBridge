@@ -271,6 +271,106 @@ def _finite_timestamp(value: Any, *, video_id: str, frame_index: int) -> float:
     return timestamp
 
 
+def motion_interval_is_valid(
+    previous_sample_index: int | None,
+    current_sample_index: int,
+    previous_timestamp: float | None,
+    current_timestamp: float,
+    *,
+    expected_interval_seconds: float = EXPECTED_INTERVAL_SECONDS,
+    interval_tolerance_seconds: float = INTERVAL_TOLERANCE_SECONDS,
+) -> bool:
+    """Return whether two sampled frames satisfy the offline cadence policy."""
+    if (
+        previous_sample_index is None
+        or previous_timestamp is None
+        or current_sample_index != previous_sample_index + 1
+        or not math.isfinite(expected_interval_seconds)
+        or expected_interval_seconds <= 0.0
+        or not math.isfinite(interval_tolerance_seconds)
+        or interval_tolerance_seconds < 0.0
+    ):
+        return False
+    try:
+        interval = float(current_timestamp) - float(previous_timestamp)
+    except (TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(interval)
+        and interval > 0.0
+        and abs(interval - expected_interval_seconds) <= interval_tolerance_seconds
+    )
+
+
+def build_motion_channels(
+    previous_features: np.ndarray | None,
+    current_features: np.ndarray,
+    *,
+    interval_valid: bool,
+    previous_pose_visibility: Sequence[Any] | None,
+    current_pose_visibility: Sequence[Any],
+    visibility_threshold: float = POSE_VISIBILITY_THRESHOLD,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build offline-defined channels, thresholding source visibility before float32 rounding."""
+    displacement = np.zeros(COORDINATE_DIMENSION, dtype=np.float32)
+    validity = np.zeros(3, dtype=np.float32)
+    if not interval_valid or previous_features is None:
+        return displacement, validity
+    if previous_features.shape != (BASE_DIMENSION,) or current_features.shape != (BASE_DIMENSION,):
+        raise MotionFeatureError(f"Motion inputs must each have {BASE_DIMENSION} baseline channels")
+
+    pose_present = previous_features[182] == 1.0 and current_features[182] == 1.0
+    pose_valid_count = 0
+    if pose_present:
+        if (
+            previous_pose_visibility is None
+            or len(previous_pose_visibility) != 14
+            or len(current_pose_visibility) != 14
+        ):
+            raise MotionFeatureError("Motion inputs must each have 14 pose visibility values")
+        for point_index in range(14):
+            try:
+                previous_visibility = float(previous_pose_visibility[point_index])
+                current_visibility = float(current_pose_visibility[point_index])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise MotionFeatureError("Pose visibility values must be numeric") from exc
+            if (
+                math.isfinite(previous_visibility)
+                and math.isfinite(current_visibility)
+                and previous_visibility >= visibility_threshold
+                and current_visibility >= visibility_threshold
+            ):
+                start = point_index * 3
+                current_xyz = current_features[start : start + 3].astype(np.float64)
+                previous_xyz = previous_features[start : start + 3].astype(np.float64)
+                if np.isfinite(current_xyz).all() and np.isfinite(previous_xyz).all():
+                    displacement[start : start + 3] = (current_xyz - previous_xyz).astype(
+                        np.float32
+                    )
+                    pose_valid_count += 1
+    validity[0] = float(pose_valid_count > 0)
+
+    for base_start, motion_start, presence_index, validity_column in (
+        (42, 42, 183, 1),
+        (105, 105, 184, 2),
+    ):
+        if (
+            previous_features[presence_index] == 1.0
+            and current_features[presence_index] == 1.0
+        ):
+            current_coordinates = current_features[base_start : base_start + 63]
+            previous_coordinates = previous_features[base_start : base_start + 63]
+            if np.isfinite(current_coordinates).all() and np.isfinite(
+                previous_coordinates
+            ).all():
+                displacement[motion_start : motion_start + 63] = (
+                    current_coordinates - previous_coordinates
+                )
+                validity[validity_column] = 1.0
+
+    return displacement, validity
+
+
 def build_video_motion_features(
     base_features: np.ndarray,
     landmark_records: Sequence[Mapping[str, Any]],
@@ -405,87 +505,43 @@ def build_video_motion_features(
         interval_valid = False
         interval_status = "first_frame_no_predecessor"
         if row_index:
-            interval = timestamp - timestamps[row_index - 1]
             if sample_indices[row_index] != sample_indices[row_index - 1] + 1:
                 interval_status = "sample_index_gap"
-            elif abs(interval - expected_interval_seconds) > interval_tolerance_seconds:
+            elif not motion_interval_is_valid(
+                sample_indices[row_index - 1],
+                sample_indices[row_index],
+                timestamps[row_index - 1],
+                timestamp,
+                expected_interval_seconds=expected_interval_seconds,
+                interval_tolerance_seconds=interval_tolerance_seconds,
+            ):
                 interval_status = "out_of_cadence"
             else:
                 interval_valid = True
                 interval_status = "valid"
 
-        if interval_valid:
-            previous = landmark_records[row_index - 1]
-            pose_points = landmark.get("upper_body_pose_landmarks") or []
-            previous_pose_points = previous.get("upper_body_pose_landmarks") or []
-            if len(pose_points) != 14 or len(previous_pose_points) != 14:
-                raise MotionFeatureError(
-                    f"Expected 14 pose landmarks for {landmark['video_id']} frame "
-                    f"{landmark['frame_sample_index']}"
-                )
-            pose_valid_count = 0
-            if bool(previous.get("upper_body_pose_detected")) and bool(
-                landmark.get("upper_body_pose_detected")
-            ):
-                for point_index, (current, prior) in enumerate(
-                    zip(pose_points, previous_pose_points)
-                ):
-                    try:
-                        current_visibility = float(current["visibility"])
-                        prior_visibility = float(prior["visibility"])
-                    except (KeyError, TypeError, ValueError) as exc:
-                        raise MotionFeatureError(
-                            f"Invalid pose values for {landmark['video_id']} frame "
-                            f"{landmark['frame_sample_index']} landmark {point_index}"
-                        ) from exc
-                    start = point_index * 3
-                    current_xyz = base_features[row_index, start : start + 3].astype(
-                        np.float64
-                    )
-                    prior_xyz = base_features[row_index - 1, start : start + 3].astype(
-                        np.float64
-                    )
-                    point_valid = (
-                        math.isfinite(current_visibility)
-                        and math.isfinite(prior_visibility)
-                        and current_visibility >= visibility_threshold
-                        and prior_visibility >= visibility_threshold
-                        and np.isfinite(current_xyz).all()
-                        and np.isfinite(prior_xyz).all()
-                    )
-                    if point_valid:
-                        displacement[row_index, start : start + 3] = (
-                            current_xyz - prior_xyz
-                        ).astype(np.float32)
-                        pose_valid_count += 1
-
-            validity[row_index, 0] = float(pose_valid_count > 0)
-
-            for side, base_start, motion_start, validity_column in (
-                ("left", 42, 42, 1),
-                ("right", 105, 105, 2),
-            ):
-                current_present = bool(landmark.get(f"{side}_hand_detected"))
-                previous_present = bool(previous.get(f"{side}_hand_detected"))
-                current_points = landmark.get(f"{side}_hand_landmarks")
-                previous_points = previous.get(f"{side}_hand_landmarks")
-                if (
-                    current_present
-                    and previous_present
-                    and current_points is not None
-                    and previous_points is not None
-                    and len(current_points) == 21
-                    and len(previous_points) == 21
-                ):
-                    current_coordinates = base_features[row_index, base_start : base_start + 63]
-                    previous_coordinates = base_features[row_index - 1, base_start : base_start + 63]
-                    if np.isfinite(current_coordinates).all() and np.isfinite(
-                        previous_coordinates
-                    ).all():
-                        displacement[
-                            row_index, motion_start : motion_start + 63
-                        ] = current_coordinates - previous_coordinates
-                        validity[row_index, validity_column] = 1.0
+        row_displacement, row_validity = build_motion_channels(
+            base_features[row_index - 1] if row_index else None,
+            base_features[row_index],
+            interval_valid=interval_valid,
+            previous_pose_visibility=(
+                [
+                    point["visibility"]
+                    for point in landmark_records[row_index - 1][
+                        "upper_body_pose_landmarks"
+                    ]
+                ]
+                if row_index
+                else None
+            ),
+            current_pose_visibility=[
+                point["visibility"]
+                for point in landmark["upper_body_pose_landmarks"]
+            ],
+            visibility_threshold=visibility_threshold,
+        )
+        displacement[row_index] = row_displacement
+        validity[row_index] = row_validity
 
         output_metadata.append(
             {
